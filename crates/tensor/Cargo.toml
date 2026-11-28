@@ -1,0 +1,10 @@
+[package]
+name = "tensor"
+description = "Shared tensor and math library used by training and inference"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rayon.workspace = true
+rand.workspace = true
+serde_json.workspace = true

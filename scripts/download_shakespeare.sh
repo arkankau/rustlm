@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Downloads the Tiny Shakespeare corpus (~1.1 MB, 40k lines of Shakespeare's plays)
-# used to train the character-level model.
+# downloads tiny shakespeare (~1.1 MB) into data/
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p data

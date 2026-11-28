@@ -1,4 +1,4 @@
-"""Loads a Rust-trained checkpoint into HF's GPT2LMHeadModel, checks logits, and samples.
+"""loads a rust checkpoint into hf's GPT2LMHeadModel, compares logits, then samples
 
     pip install torch safetensors transformers
     python scripts/check_hf_compat.py checkpoints/shakespeare
@@ -37,7 +37,7 @@ def main():
     print(f"HF GPT2LMHeadModel vs reference logits: max abs diff {diff:.2e}")
     assert diff < 1e-4, "HF and reference disagree"
 
-    # HF's generate() doesn't slide the context window, so stay within n_positions.
+    # hf generate() doesn't slide the context window, so stay under n_positions
     max_new = cfg["n_positions"] - ids.shape[1]
     torch.manual_seed(0)
     out = model.generate(ids, max_new_tokens=max_new, do_sample=True, temperature=0.8, top_k=40, pad_token_id=0)

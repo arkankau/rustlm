@@ -1,13 +1,15 @@
-//! Compares logits, loss, gradients and AdamW steps with PyTorch
-//! (fixture from `scripts/gen_reference.py`).
+// checks logits, loss, grads and adamw steps against pytorch
+// (fixture made by scripts/gen_reference.py)
 
 use std::path::Path;
 
 use rand::{rngs::StdRng, SeedableRng};
 use serde_json::Value;
 use tensor::{safetensors, Tensor};
-use train::optim::{clip_grad_norm, AdamW};
-use train::{Gpt, GptConfig};
+use train::{
+    optim::{clip_grad_norm, AdamW},
+    Gpt, GptConfig,
+};
 
 const FIXTURE: &str = "tests/fixtures/gpt_reference.safetensors";
 
@@ -27,16 +29,16 @@ fn assert_close(name: &str, got: &Tensor, want: &Tensor, rtol: f32, atol: f32) {
     }
     assert!(
         worst <= 0.0,
-        "{name}: element {worst_i} is {} but PyTorch says {}",
+        "{name}: element {worst_i} is {} but pytorch has {}",
         got.data()[worst_i],
         want.data()[worst_i]
     );
 }
 
 #[test]
-fn matches_pytorch_forward_backward_and_adamw() {
+fn test_matches_pytorch() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE);
-    let mut st = safetensors::load(&path).expect("missing fixture: run `python scripts/gen_reference.py`");
+    let mut st = safetensors::load(&path).expect("missing fixture, run scripts/gen_reference.py");
     let config: GptConfig = serde_json::from_str(&st.metadata["config"]).unwrap();
     let opt_cfg: Value = serde_json::from_str(&st.metadata["optimizer"]).unwrap();
 
@@ -47,24 +49,37 @@ fn matches_pytorch_forward_backward_and_adamw() {
     let ids = as_ids(&ids);
     let targets = as_ids(&st.take("targets").unwrap());
 
+    // forward
     let logits = model.forward(&ids, batch, seq);
     let want_logits = st.take("logits").unwrap();
-    eprintln!("logits: max |rust - torch| = {:.2e}", logits.value().max_abs_diff(&want_logits));
+    eprintln!(
+        "logits max diff {:.2e}",
+        logits.value().max_abs_diff(&want_logits)
+    );
     assert_close("logits", &logits.value(), &want_logits, 1e-4, 1e-5);
     let loss = logits.cross_entropy(&targets);
     let want_loss = st.take("loss").unwrap().data()[0];
-    assert!((loss.item() - want_loss).abs() < 1e-5, "loss {} vs PyTorch {}", loss.item(), want_loss);
+    assert!(
+        (loss.item() - want_loss).abs() < 1e-5,
+        "loss {} vs pytorch {want_loss}",
+        loss.item()
+    );
 
+    // backward
     loss.backward();
     let mut worst_grad_diff = 0.0f32;
     for (name, param) in model.named_params() {
         let want = st.take(&format!("grad.{name}")).unwrap();
-        let got = param.grad().clone().unwrap_or_else(|| panic!("{name} got no gradient"));
+        let got = param
+            .grad()
+            .clone()
+            .unwrap_or_else(|| panic!("{name} got no gradient"));
         worst_grad_diff = worst_grad_diff.max(got.max_abs_diff(&want));
         assert_close(&format!("grad of {name}"), &got, &want, 1e-3, 1e-5);
     }
-    eprintln!("gradients: max |rust - torch| over all parameters = {worst_grad_diff:.2e}");
+    eprintln!("grad max diff {worst_grad_diff:.2e}");
 
+    // a few adamw steps
     let f = |k: &str| opt_cfg[k].as_f64().unwrap() as f32;
     let params = model.params();
     let mut opt = AdamW::new(params.clone(), f("weight_decay"));
@@ -75,7 +90,11 @@ fn matches_pytorch_forward_backward_and_adamw() {
     let want_losses = st.take("adamw_losses").unwrap();
     for (step, &want) in want_losses.data().iter().enumerate() {
         let loss = model.loss(&ids, &targets, batch, seq);
-        assert!((loss.item() - want).abs() < 1e-4, "AdamW step {step}: loss {} vs PyTorch {want}", loss.item());
+        assert!(
+            (loss.item() - want).abs() < 1e-4,
+            "adamw step {step}: loss {} vs pytorch {want}",
+            loss.item()
+        );
         loss.backward();
         clip_grad_norm(&params, f("grad_clip"));
         opt.step(f("lr"));

@@ -1,17 +1,26 @@
-//! Times the phases of one training step: `cargo run --release -p train --example profile_step`.
+// times each phase of a training step
+// usage: cargo run --release -p train --example profile_step
 
 use std::time::Instant;
 
 use rand::{rngs::StdRng, Rng, SeedableRng};
-use train::optim::{clip_grad_norm, AdamW};
-use train::{Gpt, GptConfig};
+use train::{
+    optim::{clip_grad_norm, AdamW},
+    Gpt, GptConfig,
+};
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() {
-    let cfg =
-        GptConfig { vocab_size: 65, n_positions: 128, n_embd: 128, n_layer: 4, n_head: 4, layer_norm_epsilon: 1e-5 };
+    let cfg = GptConfig {
+        vocab_size: 65,
+        n_positions: 128,
+        n_embd: 128,
+        n_layer: 4,
+        n_head: 4,
+        layer_norm_epsilon: 1e-5,
+    };
     let (batch, seq) = (32, 128);
     let mut rng = StdRng::seed_from_u64(0);
     let model = Gpt::new(cfg, &mut rng);
@@ -35,13 +44,22 @@ fn main() {
         opt.zero_grad();
         let t4 = Instant::now();
         if step >= 2 {
-            for (i, d) in [t1 - t0, t2 - t1, t3 - t2, t4 - t3, t4 - t0].iter().enumerate() {
+            for (i, d) in [t1 - t0, t2 - t1, t3 - t2, t4 - t3, t4 - t0]
+                .iter()
+                .enumerate()
+            {
                 totals[i] += d.as_secs_f64() * 1e3 / steps as f64;
             }
         }
     }
-    println!("{} threads | B={batch} T={seq}", rayon::current_num_threads());
-    for (name, ms) in ["forward", "backward", "free graph", "clip + adamw", "total"].iter().zip(totals) {
+    println!(
+        "{} threads | B={batch} T={seq}",
+        rayon::current_num_threads()
+    );
+    for (name, ms) in ["forward", "backward", "free graph", "clip + adamw", "total"]
+        .iter()
+        .zip(totals)
+    {
         println!("{name:<14} {ms:7.1} ms");
     }
 }

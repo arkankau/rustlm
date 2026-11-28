@@ -1,9 +1,10 @@
-//! Operator overloading for [`Tensor`]. Shapes must match exactly (no broadcasting), and
-//! ops that consume an owned tensor reuse its buffer.
+//! operators for tensor, no broadcasting, owned left sides reuse their buffer
 
 use std::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 
 use crate::Tensor;
+
+// every owned/borrowed combo of tensor op tensor and tensor op f32
 
 macro_rules! impl_binary_op {
     ($Op:ident, $op:ident, $OpAssign:ident, $op_assign:ident, $sym:tt) => {
@@ -68,7 +69,7 @@ impl_binary_op!(Sub, sub, SubAssign, sub_assign, -);
 impl_binary_op!(Mul, mul, MulAssign, mul_assign, *);
 impl_binary_op!(Div, div, DivAssign, div_assign, /);
 
-/// Scalar on the left (`2.0 * &t`), for the commutative ops.
+// f32 on the left (2.0 * &t), only for the commutative ops
 macro_rules! impl_scalar_lhs {
     ($Op:ident, $op:ident) => {
         impl $Op<&Tensor> for f32 {
@@ -101,47 +102,5 @@ impl Neg for Tensor {
     fn neg(mut self) -> Self {
         self.map_inplace(|a| -a);
         self
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::Tensor;
-
-    fn t(v: &[f32]) -> Tensor {
-        Tensor::new(v.to_vec(), &[v.len()])
-    }
-
-    #[test]
-    fn elementwise_ops_all_forms() {
-        let a = t(&[1., 2., 3.]);
-        let b = t(&[4., 5., 6.]);
-        assert_eq!((&a + &b).data(), &[5., 7., 9.]);
-        assert_eq!((&b - &a).data(), &[3., 3., 3.]);
-        assert_eq!((&a * &b).data(), &[4., 10., 18.]);
-        assert_eq!((&b / &a).data(), &[4., 2.5, 2.]);
-        assert_eq!((a.clone() + b.clone()).data(), &[5., 7., 9.]);
-        assert_eq!((a.clone() * &b).data(), &[4., 10., 18.]);
-        assert_eq!((&a - b.clone()).data(), &[-3., -3., -3.]);
-    }
-
-    #[test]
-    fn scalar_and_assign_ops() {
-        let a = t(&[1., 2., 3.]);
-        assert_eq!((&a * 2.0).data(), &[2., 4., 6.]);
-        assert_eq!((2.0 * &a).data(), &[2., 4., 6.]);
-        assert_eq!((1.0 + a.clone()).data(), &[2., 3., 4.]);
-        assert_eq!((-&a).data(), &[-1., -2., -3.]);
-        let mut c = a.clone();
-        c += &a;
-        c *= 3.0;
-        c -= 1.0;
-        assert_eq!(c.data(), &[5., 11., 17.]);
-    }
-
-    #[test]
-    #[should_panic(expected = "shape mismatch")]
-    fn mismatched_shapes_panic() {
-        let _ = &t(&[1., 2.]) + &t(&[1., 2., 3.]);
     }
 }

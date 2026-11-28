@@ -12,6 +12,5 @@ rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 clap.workspace = true
-# Keeps freed memory for reuse; the system allocator hands big activation buffers back to
-# the OS every step, and re-faulting them costs ~30% of step time.
+# reuses freed activation buffers instead of giving them back to the os each step
 mimalloc.workspace = true

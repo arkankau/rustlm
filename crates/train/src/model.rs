@@ -1,20 +1,21 @@
-//! GPT-2's architecture at any size.
+//! gpt-2 architecture at any size
 
-use std::collections::BTreeMap;
-use std::io;
+use std::{collections::BTreeMap, io};
 
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use tensor::{nn as F, safetensors::SafeTensors, Tensor};
 
-use crate::autograd::{no_grad, Var};
-use crate::layers::{Block, Embedding, Layer, LayerNorm, Sequential};
+use crate::{
+    autograd::{no_grad, Var},
+    layers::{Block, Embedding, Layer, LayerNorm, Sequential},
+};
 
-/// Field names match Hugging Face's GPT-2 `config.json`, so this also reads GPT-2's config.
+/// same field names as hugging face's gpt-2 config.json, so it can read that too
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GptConfig {
     pub vocab_size: usize,
-    /// Context length.
+    /// context length
     pub n_positions: usize,
     pub n_embd: usize,
     pub n_layer: usize,
@@ -30,7 +31,10 @@ fn default_eps() -> f32 {
 impl GptConfig {
     pub fn validate(&self) -> Result<(), String> {
         if !self.n_embd.is_multiple_of(self.n_head) {
-            return Err(format!("n_embd ({}) must be divisible by n_head ({})", self.n_embd, self.n_head));
+            return Err(format!(
+                "n_embd ({}) must be divisible by n_head ({})",
+                self.n_embd, self.n_head
+            ));
         }
         if self.vocab_size == 0 || self.n_positions == 0 || self.n_layer == 0 {
             return Err("vocab_size, n_positions and n_layer must be positive".into());
@@ -42,10 +46,10 @@ impl GptConfig {
 #[derive(Debug)]
 pub struct Gpt {
     pub config: GptConfig,
-    /// Also the (tied) LM head.
+    /// also used as the lm head (tied weights)
     pub wte: Embedding,
     pub wpe: Embedding,
-    /// Blocks `h.0..h.{n_layer - 1}`, then the final layer norm `ln_f`.
+    /// blocks h.0 to h.{n_layer - 1}, then ln_f
     pub layers: Sequential,
 }
 
@@ -58,14 +62,28 @@ impl Gpt {
         for i in 0..config.n_layer {
             layers.push(
                 format!("h.{i}"),
-                Block::new(config.n_embd, config.n_head, config.n_layer, config.layer_norm_epsilon, rng),
+                Block::new(
+                    config.n_embd,
+                    config.n_head,
+                    config.n_layer,
+                    config.layer_norm_epsilon,
+                    rng,
+                ),
             );
         }
-        layers.push("ln_f", LayerNorm::new(config.n_embd, config.layer_norm_epsilon));
-        Self { config, wte, wpe, layers }
+        layers.push(
+            "ln_f",
+            LayerNorm::new(config.n_embd, config.layer_norm_epsilon),
+        );
+        Self {
+            config,
+            wte,
+            wpe,
+            layers,
+        }
     }
 
-    /// Token ids `[batch, seq]` -> logits `[batch, seq, vocab]`.
+    /// ids [batch, seq] -> logits [batch, seq, vocab]
     pub fn forward(&self, ids: &[usize], batch: usize, seq: usize) -> Var {
         assert!(
             seq <= self.config.n_positions,
@@ -99,17 +117,24 @@ impl Gpt {
     }
 
     pub fn state_dict(&self) -> Vec<(String, Tensor)> {
-        self.named_params().into_iter().map(|(n, p)| (n, p.value().clone())).collect()
+        self.named_params()
+            .into_iter()
+            .map(|(n, p)| (n, p.value().clone()))
+            .collect()
     }
 
-    /// Loads every parameter by name; extra tensors in the file are ignored.
+    /// loads each param by name, extra tensors in the file are ignored
     pub fn load_state(&self, st: &mut SafeTensors) -> io::Result<()> {
         for (name, param) in self.named_params() {
             let t = st.take(&name)?;
             if t.shape() != param.value().shape() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("{name}: checkpoint shape {:?} but model expects {:?}", t.shape(), param.shape()),
+                    format!(
+                        "{name}: checkpoint has shape {:?} but the model wants {:?}",
+                        t.shape(),
+                        param.shape()
+                    ),
                 ));
             }
             *param.value_mut() = t;
@@ -117,7 +142,7 @@ impl Gpt {
         Ok(())
     }
 
-    /// Samples `max_new` tokens after `prompt`. Temperature 0 is greedy decoding.
+    /// temperature 0 means greedy
     pub fn generate(
         &self,
         prompt: &[usize],
@@ -144,7 +169,12 @@ impl Gpt {
     }
 }
 
-pub fn sample_logits(logits: &[f32], temperature: f32, top_k: Option<usize>, rng: &mut impl Rng) -> usize {
+pub fn sample_logits(
+    logits: &[f32],
+    temperature: f32,
+    top_k: Option<usize>,
+    rng: &mut impl Rng,
+) -> usize {
     if temperature <= 0.0 {
         return Tensor::new(logits.to_vec(), &[logits.len()]).argmax();
     }
@@ -153,7 +183,10 @@ pub fn sample_logits(logits: &[f32], temperature: f32, top_k: Option<usize>, rng
         let mut sorted = scaled.clone();
         sorted.sort_unstable_by(|a, b| b.total_cmp(a));
         let threshold = sorted[k - 1];
-        scaled.iter_mut().filter(|l| **l < threshold).for_each(|l| *l = f32::NEG_INFINITY);
+        scaled
+            .iter_mut()
+            .filter(|l| **l < threshold)
+            .for_each(|l| *l = f32::NEG_INFINITY);
     }
     F::softmax_inplace(&mut scaled);
     let r: f32 = rng.gen();
@@ -164,73 +197,6 @@ pub fn sample_logits(logits: &[f32], temperature: f32, top_k: Option<usize>, rng
             return i;
         }
     }
-    // Rounding can leave the total just under 1.
+    // float rounding can leave the total just under 1
     scaled.iter().rposition(|&p| p > 0.0).unwrap_or(0)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use rand::{rngs::StdRng, SeedableRng};
-
-    fn tiny_config() -> GptConfig {
-        GptConfig { vocab_size: 11, n_positions: 8, n_embd: 16, n_layer: 2, n_head: 4, layer_norm_epsilon: 1e-5 }
-    }
-
-    #[test]
-    fn param_names_match_gpt2_checkpoint() {
-        let model = Gpt::new(tiny_config(), &mut StdRng::seed_from_u64(0));
-        let names: Vec<String> = model.named_params().into_iter().map(|(n, _)| n).collect();
-        assert_eq!(names.len(), 2 + 2 * 12 + 2);
-        for expected in [
-            "wte.weight",
-            "wpe.weight",
-            "h.0.ln_1.weight",
-            "h.0.attn.c_attn.weight",
-            "h.0.attn.c_attn.bias",
-            "h.0.attn.c_proj.weight",
-            "h.1.mlp.c_fc.weight",
-            "h.1.mlp.c_proj.bias",
-            "h.1.ln_2.bias",
-            "ln_f.weight",
-        ] {
-            assert!(names.iter().any(|n| n == expected), "missing {expected}");
-        }
-        let shapes: BTreeMap<_, _> = model.named_params().into_iter().map(|(n, p)| (n, p.shape())).collect();
-        assert_eq!(shapes["h.0.attn.c_attn.weight"], vec![16, 48], "Conv1D layout is [in, out]");
-        assert_eq!(shapes["h.0.mlp.c_proj.weight"], vec![64, 16]);
-    }
-
-    #[test]
-    fn initial_loss_is_near_uniform() {
-        let cfg = tiny_config();
-        let model = Gpt::new(cfg.clone(), &mut StdRng::seed_from_u64(1));
-        let mut rng = StdRng::seed_from_u64(2);
-        let ids: Vec<usize> = (0..2 * 8).map(|_| rng.gen_range(0..cfg.vocab_size)).collect();
-        let targets: Vec<usize> = (0..2 * 8).map(|_| rng.gen_range(0..cfg.vocab_size)).collect();
-        let loss = model.loss(&ids, &targets, 2, 8).item();
-        let uniform = (cfg.vocab_size as f32).ln();
-        assert!((loss - uniform).abs() < 0.1, "loss {loss} vs ln(V) {uniform}");
-    }
-
-    #[test]
-    fn model_is_causal() {
-        let model = Gpt::new(tiny_config(), &mut StdRng::seed_from_u64(3));
-        let a = model.forward(&[1, 2, 3, 4, 5], 1, 5).value().clone();
-        let b = model.forward(&[1, 2, 3, 9, 9], 1, 5).value().clone();
-        let v = 11;
-        assert_eq!(&a.data()[..3 * v], &b.data()[..3 * v], "future tokens must not leak into the past");
-        assert_ne!(&a.data()[3 * v..], &b.data()[3 * v..]);
-    }
-
-    #[test]
-    fn sampling_respects_top_k_and_greedy() {
-        let mut rng = StdRng::seed_from_u64(4);
-        let logits = [0.0, 5.0, 4.9, -3.0];
-        assert_eq!(sample_logits(&logits, 0.0, None, &mut rng), 1);
-        for _ in 0..200 {
-            let t = sample_logits(&logits, 1.0, Some(2), &mut rng);
-            assert!(t == 1 || t == 2);
-        }
-    }
 }

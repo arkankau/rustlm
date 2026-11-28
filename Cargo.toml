@@ -20,6 +20,6 @@ codegen-units = 1
 lto = "thin"
 debug = "line-tables-only"
 
-# Tests run the numeric kernels a lot; keep them reasonably fast.
+# tests run the kernels a lot
 [profile.test]
 opt-level = 2

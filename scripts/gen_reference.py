@@ -1,4 +1,4 @@
-"""Writes the PyTorch reference fixture for crates/train/tests/pytorch_reference.rs.
+"""writes the pytorch fixture for crates/train/tests/pytorch_reference.rs
 
     pip install torch safetensors && python scripts/gen_reference.py
 """
@@ -22,8 +22,7 @@ OUT = os.path.join(os.path.dirname(__file__), "..", "crates", "train", "tests", 
 
 def main():
     torch.manual_seed(0)
-    # Random everything, including biases and layer-norm gains, so every code path
-    # (not just the "identity" init) is exercised.
+    # random biases and layer norm gains too, not just the default init
     params = {}
     for name, shape in param_shapes(CFG).items():
         if name.endswith("ln_1.weight") or name.endswith("ln_2.weight") or name == "ln_f.weight":
@@ -46,7 +45,7 @@ def main():
     for name, p in params.items():
         tensors[f"grad.{name}"] = p.grad.detach().clone()
 
-    # A few optimizer steps on the same batch. Weight decay only on matrices.
+    # a few adamw steps on the same batch, weight decay only on matrices
     decay = [p for n, p in params.items() if p.dim() >= 2]
     no_decay = [p for n, p in params.items() if p.dim() < 2]
     opt = torch.optim.AdamW(

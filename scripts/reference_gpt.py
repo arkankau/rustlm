@@ -1,4 +1,4 @@
-"""Minimal PyTorch GPT with the same architecture and parameter names as the Rust model."""
+"""small pytorch gpt with the same layers and param names as the rust model"""
 
 import math
 
@@ -7,7 +7,7 @@ import torch.nn.functional as F
 
 
 def param_shapes(cfg):
-    """Ordered {name: shape} exactly as Gpt::named_params() returns them in Rust."""
+    """{name: shape} in the same order as Gpt::named_params() in rust"""
     C, V, P = cfg["n_embd"], cfg["vocab_size"], cfg["n_positions"]
     shapes = {"wte.weight": (V, C), "wpe.weight": (P, C)}
     for i in range(cfg["n_layer"]):
@@ -25,7 +25,7 @@ def param_shapes(cfg):
 
 
 def forward(params, cfg, ids):
-    """ids: LongTensor [B, T] -> logits [B, T, V]."""
+    """ids [B, T] -> logits [B, T, V]"""
     B, T = ids.shape
     C, nh = cfg["n_embd"], cfg["n_head"]
     eps = cfg.get("layer_norm_epsilon", 1e-5)

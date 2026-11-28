@@ -1,4 +1,4 @@
-"""Plots the loss curves written by `train` (train_log.csv + eval_log.csv).
+"""plots train_log.csv and eval_log.csv written by `train`
 
     pip install matplotlib
     python scripts/plot_loss.py checkpoints/shakespeare        # -> checkpoints/shakespeare/loss_curve.png
@@ -33,7 +33,7 @@ def main():
     fig, ax = plt.subplots(figsize=(8, 4.5), dpi=200)
     fig.patch.set_facecolor("white")
 
-    # Per-step training loss: noisy, so drawn faint behind the evaluation lines.
+    # per-step train loss is noisy, so draw it faint behind the eval lines
     ax.plot([int(r["step"]) for r in steps], [float(r["loss"]) for r in steps],
             color=TRAIN, alpha=0.25, linewidth=1, zorder=1, label="train (each step)")
 
@@ -42,7 +42,7 @@ def main():
         ys = [float(r[key]) for r in evals]
         ax.plot(es, ys, color=color, linewidth=2, marker="o", markersize=4.5,
                 markeredgecolor="white", markeredgewidth=1, label=f"{label} (eval)", zorder=3)
-        # Direct label at the end of the line, in text ink, with the final value.
+        # final value at the end of each line
         ax.annotate(f"{label} {ys[-1]:.3f}", xy=(es[-1], ys[-1]), xytext=(8, 0), textcoords="offset points",
                     va="center", fontsize=9, color=TEXT)
 

@@ -1,4 +1,4 @@
-//! Shared tensor and math library used by training and inference.
+//! tensor and math library shared by training and inference
 
 pub mod kernels;
 pub mod nn;

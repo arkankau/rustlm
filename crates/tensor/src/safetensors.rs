@@ -1,10 +1,11 @@
-//! Reader/writer for the safetensors format (`[u64 N][N-byte JSON header][raw data]`),
-//! which GPT-2's weights and our checkpoints both use.
+//! safetensors reader/writer: [u64 n][n byte json header][raw data]
 
-use std::collections::BTreeMap;
-use std::fs;
-use std::io::{self, Write};
-use std::path::Path;
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{self, Write},
+    path::Path,
+};
 
 use serde_json::{json, Map, Value};
 
@@ -19,9 +20,10 @@ pub struct SafeTensors {
 }
 
 impl SafeTensors {
-    /// Removes and returns a tensor, or errors if it is missing.
     pub fn take(&mut self, name: &str) -> io::Result<Tensor> {
-        self.tensors.remove(name).ok_or_else(|| invalid(format!("missing tensor '{name}'")))
+        self.tensors
+            .remove(name)
+            .ok_or_else(|| invalid(format!("missing tensor '{name}'")))
     }
 }
 
@@ -39,8 +41,9 @@ pub fn serialize(tensors: &[(&str, &Tensor)], metadata: &BTreeMap<String, String
         );
         offset += bytes;
     }
-    let mut header_bytes = serde_json::to_vec(&Value::Object(header)).expect("header is valid JSON");
-    // Pad so the tensor data starts 8-byte aligned.
+    let mut header_bytes =
+        serde_json::to_vec(&Value::Object(header)).expect("header is valid JSON");
+    // pad so the data starts 8-byte aligned
     while !header_bytes.len().is_multiple_of(8) {
         header_bytes.push(b' ');
     }
@@ -61,7 +64,7 @@ pub fn save(
     metadata: &BTreeMap<String, String>,
 ) -> io::Result<()> {
     let bytes = serialize(tensors, metadata);
-    // Write then rename, so a crash never leaves a truncated file.
+    // write to a tmp file then rename, so a crash can't leave half a file
     let path = path.as_ref();
     let tmp = path.with_extension("safetensors.tmp");
     let mut f = fs::File::create(&tmp)?;
@@ -70,7 +73,7 @@ pub fn save(
     fs::rename(&tmp, path)
 }
 
-/// Only `F32` tensors are supported.
+/// only reads F32 tensors
 pub fn deserialize(bytes: &[u8]) -> io::Result<SafeTensors> {
     if bytes.len() < 8 {
         return Err(invalid("file too short for safetensors header".into()));
@@ -79,9 +82,14 @@ pub fn deserialize(bytes: &[u8]) -> io::Result<SafeTensors> {
     let data_start = 8usize
         .checked_add(header_len)
         .filter(|&end| end <= bytes.len())
-        .ok_or_else(|| invalid(format!("header length {header_len} exceeds file size {}", bytes.len())))?;
-    let header: Map<String, Value> =
-        serde_json::from_slice(&bytes[8..data_start]).map_err(|e| invalid(format!("bad safetensors header: {e}")))?;
+        .ok_or_else(|| {
+            invalid(format!(
+                "header length {header_len} exceeds file size {}",
+                bytes.len()
+            ))
+        })?;
+    let header: Map<String, Value> = serde_json::from_slice(&bytes[8..data_start])
+        .map_err(|e| invalid(format!("bad safetensors header: {e}")))?;
     let data = &bytes[data_start..];
 
     let mut result = SafeTensors::default();
@@ -98,13 +106,19 @@ pub fn deserialize(bytes: &[u8]) -> io::Result<SafeTensors> {
         }
         let dtype = info["dtype"].as_str().unwrap_or("?");
         if dtype != "F32" {
-            return Err(invalid(format!("tensor '{name}' has dtype {dtype}; only F32 is supported")));
+            return Err(invalid(format!(
+                "tensor '{name}' has dtype {dtype}; only F32 is supported"
+            )));
         }
         let shape: Vec<usize> = info["shape"]
             .as_array()
             .ok_or_else(|| invalid(format!("tensor '{name}' has no shape")))?
             .iter()
-            .map(|d| d.as_u64().map(|d| d as usize).ok_or_else(|| invalid(format!("bad shape for '{name}'"))))
+            .map(|d| {
+                d.as_u64()
+                    .map(|d| d as usize)
+                    .ok_or_else(|| invalid(format!("bad shape for '{name}'")))
+            })
             .collect::<io::Result<_>>()?;
         let offsets = info["data_offsets"].as_array().filter(|o| o.len() == 2);
         let (begin, end) = match offsets.map(|o| (o[0].as_u64(), o[1].as_u64())) {
@@ -118,7 +132,10 @@ pub fn deserialize(bytes: &[u8]) -> io::Result<SafeTensors> {
                 data.len()
             )));
         }
-        let values = data[begin..end].chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+        let values = data[begin..end]
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .collect();
         result.tensors.insert(name, Tensor::new(values, &shape));
     }
     Ok(result)
@@ -126,58 +143,11 @@ pub fn deserialize(bytes: &[u8]) -> io::Result<SafeTensors> {
 
 pub fn load(path: impl AsRef<Path>) -> io::Result<SafeTensors> {
     let path = path.as_ref();
-    let bytes = fs::read(path).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+    let bytes =
+        fs::read(path).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
     deserialize(&bytes)
 }
 
 fn invalid(msg: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn roundtrip() {
-        let a = Tensor::new(vec![1.0, -2.5, 3.25, 4.0, 5.0, 6.0], &[2, 3]);
-        let b = Tensor::new(vec![7.0], &[1]);
-        let mut meta = BTreeMap::new();
-        meta.insert("format".to_string(), "pt".to_string());
-        let bytes = serialize(&[("h.0.weight", &a), ("bias", &b)], &meta);
-        let header_len = u64::from_le_bytes(bytes[..8].try_into().unwrap());
-        assert_eq!(header_len % 8, 0, "tensor data must start aligned");
-
-        let mut st = deserialize(&bytes).unwrap();
-        assert_eq!(st.metadata, meta);
-        assert_eq!(st.take("h.0.weight").unwrap(), a);
-        assert_eq!(st.take("bias").unwrap(), b);
-        assert!(st.take("missing").is_err());
-    }
-
-    #[test]
-    fn reads_hand_written_file() {
-        let header = br#"{"x":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}"#;
-        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
-        bytes.extend_from_slice(header);
-        bytes.extend_from_slice(&1.5f32.to_le_bytes());
-        bytes.extend_from_slice(&(-2.0f32).to_le_bytes());
-        let st = deserialize(&bytes).unwrap();
-        assert_eq!(st.tensors["x"].data(), &[1.5, -2.0]);
-    }
-
-    #[test]
-    fn rejects_corrupt_files() {
-        assert!(deserialize(&[1, 2, 3]).is_err());
-        let header = br#"{"x":{"dtype":"F32","shape":[4],"data_offsets":[0,8]}}"#;
-        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
-        bytes.extend_from_slice(header);
-        bytes.extend_from_slice(&[0u8; 8]);
-        assert!(deserialize(&bytes).is_err(), "shape needs 16 bytes, offsets give 8");
-        let header = br#"{"x":{"dtype":"F16","shape":[4],"data_offsets":[0,8]}}"#;
-        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
-        bytes.extend_from_slice(header);
-        bytes.extend_from_slice(&[0u8; 8]);
-        assert!(deserialize(&bytes).unwrap_err().to_string().contains("F16"));
-    }
 }

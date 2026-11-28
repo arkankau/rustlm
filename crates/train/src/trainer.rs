@@ -1,69 +1,73 @@
-//! The training loop.
+//! training loop
 
-use std::fs::{self, File};
-use std::io::{self, BufWriter, Write};
-use std::path::Path;
-use std::time::Instant;
+use std::{
+    fs::{self, File},
+    io::{self, BufWriter, Write},
+    path::Path,
+    time::Instant,
+};
 
 use rand::{rngs::StdRng, SeedableRng};
 use serde::{Deserialize, Serialize};
 
-use crate::autograd::no_grad;
-use crate::checkpoint;
-use crate::data::{CharTokenizer, Dataset, Split};
-use crate::model::{Gpt, GptConfig};
-use crate::optim::{clip_grad_norm, cosine_lr, AdamW};
+use crate::{
+    autograd::no_grad,
+    checkpoint,
+    data::{CharTokenizer, Dataset, Split},
+    model::{Gpt, GptConfig},
+    optim::{clip_grad_norm, cosine_lr, AdamW},
+};
 
-/// Training hyperparameters (also the `train` CLI flags), saved as `train_config.json`.
+/// training settings, also the `train` cli flags, saved as train_config.json
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, clap::Args)]
 pub struct TrainConfig {
-    /// Transformer blocks.
+    /// number of transformer blocks
     #[arg(long, default_value_t = DEFAULT.n_layer)]
     pub n_layer: usize,
-    /// Attention heads per block.
+    /// attention heads per block
     #[arg(long, default_value_t = DEFAULT.n_head)]
     pub n_head: usize,
-    /// Embedding / residual stream width.
+    /// embedding width
     #[arg(long, default_value_t = DEFAULT.n_embd)]
     pub n_embd: usize,
-    /// Context length in characters.
+    /// context length in characters
     #[arg(long, default_value_t = DEFAULT.block_size)]
     pub block_size: usize,
-    /// Sequences per optimizer step.
+    /// sequences per step
     #[arg(long, default_value_t = DEFAULT.batch_size)]
     pub batch_size: usize,
-    /// Optimizer steps.
+    /// number of optimizer steps
     #[arg(long, default_value_t = DEFAULT.max_steps)]
     pub max_steps: usize,
-    /// Peak learning rate.
+    /// peak learning rate
     #[arg(long, default_value_t = DEFAULT.lr)]
     pub lr: f32,
-    /// Final learning rate after cosine decay.
+    /// learning rate at the end of the cosine decay
     #[arg(long, default_value_t = DEFAULT.min_lr)]
     pub min_lr: f32,
-    /// Linear warmup steps.
+    /// linear warmup steps
     #[arg(long, default_value_t = DEFAULT.warmup_steps)]
     pub warmup_steps: usize,
     #[arg(long, default_value_t = DEFAULT.weight_decay)]
     pub weight_decay: f32,
-    /// Adam beta2 (0.99 suits the small number of tokens per step).
+    /// adam beta2
     #[arg(long, default_value_t = DEFAULT.beta2)]
     pub beta2: f32,
-    /// Clip the global gradient norm to this value.
+    /// max total grad norm
     #[arg(long, default_value_t = DEFAULT.grad_clip)]
     pub grad_clip: f32,
-    /// Evaluate (and checkpoint if improved) every N steps.
+    /// evaluate every n steps, and save if val loss improved
     #[arg(long, default_value_t = DEFAULT.eval_interval)]
     pub eval_interval: usize,
-    /// Batches averaged per evaluation.
+    /// batches averaged per evaluation
     #[arg(long, default_value_t = DEFAULT.eval_iters)]
     pub eval_iters: usize,
-    /// Print a progress line every N steps.
+    /// print progress every n steps
     #[arg(long, default_value_t = DEFAULT.log_interval)]
     pub log_interval: usize,
     #[arg(long, default_value_t = DEFAULT.seed)]
     pub seed: u64,
-    /// Fraction of the text held out for validation.
+    /// fraction of the text held out for validation
     #[arg(long, default_value_t = DEFAULT.val_fraction)]
     pub val_fraction: f64,
 }
@@ -102,7 +106,7 @@ pub struct TrainSummary {
     pub seconds: f64,
 }
 
-/// Mean train and val loss over `cfg.eval_iters` batches, with a fixed seed.
+/// mean (train, val) loss over eval_iters batches, same seed every time
 pub fn estimate_loss(model: &Gpt, data: &Dataset, cfg: &TrainConfig, seq: usize) -> (f32, f32) {
     let _guard = no_grad();
     let mut rng = StdRng::seed_from_u64(cfg.seed ^ 0x5EED_E7A1);
@@ -117,8 +121,13 @@ pub fn estimate_loss(model: &Gpt, data: &Dataset, cfg: &TrainConfig, seq: usize)
     (mean(Split::Train), mean(Split::Val))
 }
 
-/// Trains on `text`, writing checkpoints and CSV logs into `out_dir`.
-pub fn train(text: &str, out_dir: &Path, cfg: &TrainConfig, init_from: Option<&Path>) -> io::Result<TrainSummary> {
+/// writes the checkpoint and csv logs into out_dir
+pub fn train(
+    text: &str,
+    out_dir: &Path,
+    cfg: &TrainConfig,
+    init_from: Option<&Path>,
+) -> io::Result<TrainSummary> {
     let mut rng = StdRng::seed_from_u64(cfg.seed);
     let (model, tokenizer) = match init_from {
         Some(dir) => {
@@ -135,12 +144,16 @@ pub fn train(text: &str, out_dir: &Path, cfg: &TrainConfig, init_from: Option<&P
                 n_head: cfg.n_head,
                 layer_norm_epsilon: 1e-5,
             };
-            config.validate().map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            config
+                .validate()
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
             (Gpt::new(config, &mut rng), tokenizer)
         }
     };
     let seq = cfg.block_size.min(model.config.n_positions);
-    let tokens = tokenizer.encode(text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let tokens = tokenizer
+        .encode(text)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let data = Dataset::new(tokens, cfg.val_fraction);
 
     println!(
@@ -161,7 +174,10 @@ pub fn train(text: &str, out_dir: &Path, cfg: &TrainConfig, init_from: Option<&P
     );
 
     fs::create_dir_all(out_dir)?;
-    fs::write(out_dir.join("train_config.json"), serde_json::to_string_pretty(cfg)? + "\n")?;
+    fs::write(
+        out_dir.join("train_config.json"),
+        serde_json::to_string_pretty(cfg)? + "\n",
+    )?;
     let mut step_log = BufWriter::new(File::create(out_dir.join("train_log.csv"))?);
     writeln!(step_log, "step,loss,lr,grad_norm,ms")?;
     let mut eval_log = BufWriter::new(File::create(out_dir.join("eval_log.csv"))?);
@@ -183,7 +199,10 @@ pub fn train(text: &str, out_dir: &Path, cfg: &TrainConfig, init_from: Option<&P
         if step % eval_interval == 0 || step == cfg.max_steps {
             let (train_loss, val_loss) = estimate_loss(&model, &data, cfg, seq);
             let elapsed = start.elapsed().as_secs_f64();
-            writeln!(eval_log, "{step},{train_loss:.5},{val_loss:.5},{elapsed:.1}")?;
+            writeln!(
+                eval_log,
+                "{step},{train_loss:.5},{val_loss:.5},{elapsed:.1}"
+            )?;
             eval_log.flush()?;
             if step == 0 {
                 initial_val_loss = val_loss;
@@ -202,21 +221,26 @@ pub fn train(text: &str, out_dir: &Path, cfg: &TrainConfig, init_from: Option<&P
 
         let t0 = Instant::now();
         let lr = cosine_lr(step, cfg.warmup_steps, cfg.max_steps, cfg.lr, cfg.min_lr);
-        let (x, y) = train_batches.next().expect("the batch iterator never ends");
+        let (x, y) = train_batches.next().expect("batches() never ends");
         let loss = model.loss(&x, &y, cfg.batch_size, seq);
         let loss_value = loss.item();
         if !loss_value.is_finite() {
-            return Err(io::Error::other(format!("loss became {loss_value} at step {step}; try a lower --lr")));
+            return Err(io::Error::other(format!(
+                "loss became {loss_value} at step {step}, try a lower --lr"
+            )));
         }
         loss.backward();
-        drop(loss); // frees the activations held by the graph
+        drop(loss); // frees the graph's activations
         let grad_norm = clip_grad_norm(&params, cfg.grad_clip);
         opt.step(lr);
         opt.zero_grad();
         let ms = t0.elapsed().as_secs_f64() * 1e3;
         final_train_loss = loss_value;
 
-        writeln!(step_log, "{step},{loss_value:.5},{lr:.6e},{grad_norm:.4},{ms:.1}")?;
+        writeln!(
+            step_log,
+            "{step},{loss_value:.5},{lr:.6e},{grad_norm:.4},{ms:.1}"
+        )?;
         if step % log_interval == 0 {
             let tok_per_s = (cfg.batch_size * seq) as f64 / (ms / 1e3);
             println!(
@@ -225,45 +249,10 @@ pub fn train(text: &str, out_dir: &Path, cfg: &TrainConfig, init_from: Option<&P
         }
     }
     step_log.flush()?;
-    Ok(TrainSummary { initial_val_loss, best_val_loss, final_train_loss, seconds: start.elapsed().as_secs_f64() })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn short_run_reduces_loss_and_writes_checkpoint() {
-        let text = "to be or not to be, that is the question.\n".repeat(60);
-        let dir = std::env::temp_dir().join(format!("rustlm-train-test-{}", std::process::id()));
-        let cfg = TrainConfig {
-            n_layer: 1,
-            n_head: 2,
-            n_embd: 16,
-            block_size: 16,
-            batch_size: 8,
-            max_steps: 150,
-            lr: 1e-2,
-            min_lr: 1e-3,
-            warmup_steps: 10,
-            eval_interval: 50,
-            eval_iters: 4,
-            log_interval: 1000,
-            ..TrainConfig::default()
-        };
-        let summary = train(&text, &dir, &cfg, None).unwrap();
-        assert!(
-            summary.best_val_loss < 0.6 * summary.initial_val_loss,
-            "val loss {} -> {}",
-            summary.initial_val_loss,
-            summary.best_val_loss
-        );
-        for file in ["config.json", "model.safetensors", "tokenizer.json", "train_log.csv", "eval_log.csv"] {
-            assert!(dir.join(file).exists(), "{file} missing");
-        }
-        let (model, tok) = checkpoint::load(&dir).unwrap();
-        let out = model.generate(&tok.encode("to be").unwrap(), 10, 0.0, None, &mut StdRng::seed_from_u64(0));
-        assert_eq!(out.len(), 15);
-        fs::remove_dir_all(&dir).unwrap();
-    }
+    Ok(TrainSummary {
+        initial_val_loss,
+        best_val_loss,
+        final_train_loss,
+        seconds: start.elapsed().as_secs_f64(),
+    })
 }

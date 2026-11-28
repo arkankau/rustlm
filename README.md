@@ -17,6 +17,7 @@ crates/tensor/    shared tensor + math library (used by training and inference)
                       softmax, cross-entropy, embedding
   src/safetensors.rs  .safetensors reader/writer (the format GPT-2 ships in)
   examples/bench.rs   kernel benchmarks at training shapes
+  tests/              one test file per module (tensor, ops, kernels, nn, safetensors)
 crates/train/     autograd engine, GPT model, optimizer, training loop
   src/autograd.rs     Var = Rc<Node> with RefCell value/grad; reverse-mode backprop
   src/layers.rs       Layer trait (Debug supertrait, default params()) + Linear, LayerNorm,
@@ -28,7 +29,8 @@ crates/train/     autograd engine, GPT model, optimizer, training loop
   src/trainer.rs      the training loop (also defines all CLI flags)
   src/main.rs         `train` binary
   src/bin/sample.rs   `sample` binary (text generation from a checkpoint)
-  tests/pytorch_reference.rs   end-to-end check against PyTorch
+  tests/              one test file per module, plus pytorch_reference.rs
+                      (end-to-end check against PyTorch)
 scripts/          dataset download, PyTorch/HF verification, loss plots
 ```
 
@@ -101,6 +103,9 @@ lower, though we haven't measured how much yet.
 cargo test --workspace
 ```
 
+Tests are kept out of the source files: each module's tests are in its crate's `tests/`
+folder under the same name (`crates/tensor/tests/nn.rs` tests `crates/tensor/src/nn.rs`).
+
 * **tensor**: matmul variants against a naive implementation over awkward sizes,
   attention against a naive implementation (plus a causality check), and every
   backward kernel against finite differences. Also covers operator overloading and
@@ -160,8 +165,8 @@ embeddings, and an LM head tied to the token embedding.
 * The model's stack is a `Sequential`, a container of `Vec<(String, Box<dyn Layer>)>` like
   PyTorch's `nn.Sequential`: the blocks `h.0`, `h.1`, … then the final layer norm `ln_f`.
   * It is a reusable library type that accepts any `Layer`, including types defined outside
-    the crate. That open set of types is when the course says to use trait objects; a test
-    shows this with a layer type defined only in the test.
+    the crate. That open set of types is when the course says to use trait objects;
+    `crates/train/tests/layers.rs` shows this with a layer type defined only in the test.
   * Each layer's name becomes the prefix of its parameters, so `named_params()` yields exactly
     GPT-2's checkpoint keys.
 * Inside a `Block`, the sub-layers (layer norms, attention, MLP) are a fixed set, so they

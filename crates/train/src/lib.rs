@@ -1,4 +1,4 @@
-//! Autograd engine, GPT model, optimizer, data pipeline and checkpointing.
+//! autograd, gpt model, optimizer, data loading and checkpoints
 
 pub mod autograd;
 pub mod checkpoint;

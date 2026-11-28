@@ -1,6 +1,4 @@
-//! Training side of rustlm: a small autograd engine, GPT-2-style model, optimizer,
-//! data pipeline and checkpointing. The binaries in `src/main.rs` (training) and
-//! `src/bin/sample.rs` (text generation) are thin CLIs over this library.
+//! Autograd engine, GPT model, optimizer, data pipeline and checkpointing.
 
 pub mod autograd;
 pub mod checkpoint;

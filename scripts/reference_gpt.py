@@ -1,7 +1,4 @@
-"""A minimal PyTorch GPT with exactly the same architecture, parameter names and
-weight layouts as the Rust model in crates/train (which in turn match Hugging Face's
-GPT-2 checkpoint). Used to generate reference values for the Rust tests.
-"""
+"""Minimal PyTorch GPT with the same architecture and parameter names as the Rust model."""
 
 import math
 

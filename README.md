@@ -19,10 +19,11 @@ crates/tensor/    shared tensor + math library (used by training and inference)
   examples/bench.rs   kernel benchmarks at training shapes
 crates/train/     autograd engine, GPT model, optimizer, training loop
   src/autograd.rs     Var = Rc<Node> with RefCell value/grad; reverse-mode backprop
-  src/layers.rs       Layer trait + Linear, LayerNorm, Embedding, attention, MLP, Block
+  src/layers.rs       Layer trait (Debug supertrait, default params()) + Linear, LayerNorm,
+                      Embedding, attention, MLP, Block, Sequential (Vec<Box<dyn Layer>>)
   src/model.rs        GptConfig, Gpt (forward, loss, generate), weight loading
   src/optim.rs        AdamW, gradient clipping, cosine LR schedule
-  src/data.rs         character tokenizer, train/val batches
+  src/data.rs         character tokenizer, train/val split, `Batches` iterator
   src/checkpoint.rs   save/load a GPT-2-format checkpoint directory
   src/trainer.rs      the training loop (also defines all CLI flags)
   src/main.rs         `train` binary
@@ -153,10 +154,28 @@ thread, and all the heavy lifting happens inside `tensor` kernels that operate o
 `Arc<Mutex<…>>` is needed.
 
 **Model.** GPT-2's architecture: pre-LayerNorm blocks, tanh-GELU MLP, learned position
-embeddings, and an LM head tied to the token embedding. Layers implement a `Layer`
-trait, and the model holds `Vec<(String, Box<dyn Layer>)>` (the blocks plus the final
-layer norm). Parameter names come from those strings, so `named_params()` yields exactly
-GPT-2's checkpoint keys.
+embeddings, and an LM head tied to the token embedding.
+* Every building block implements a `Layer` trait: `forward`, `collect_params`, a default
+  `params()` method, and a `Debug` supertrait.
+* The model's stack is a `Sequential`, a container of `Vec<(String, Box<dyn Layer>)>` like
+  PyTorch's `nn.Sequential`: the blocks `h.0`, `h.1`, … then the final layer norm `ln_f`.
+  * It is a reusable library type that accepts any `Layer`, including types defined outside
+    the crate. That open set of types is when the course says to use trait objects; a test
+    shows this with a layer type defined only in the test.
+  * Each layer's name becomes the prefix of its parameters, so `named_params()` yields exactly
+    GPT-2's checkpoint keys.
+* Inside a `Block`, the sub-layers (layer norms, attention, MLP) are a fixed set, so they
+  are stored by concrete type and called with static dispatch.
+* The autograd graph also uses trait objects: each backward rule is a different closure type,
+  stored as `Box<dyn Fn(..)>`.
+
+**Idioms.**
+* `Tensor` and `Var` are `#[must_use]`: ops return new values, so forgetting to use a
+  result is a compiler warning.
+* Training batches come from an iterator (`Dataset::batches(..)`). The training loop calls
+  `next()`, and evaluation uses `.take(n).map(..).sum()`.
+* Both binaries have a `run() -> Result<(), Box<dyn Error>>` that propagates any error with
+  `?`; `main` prints the error once.
 
 **Allocator.** Each step builds and drops a graph full of large activation buffers.
 glibc's malloc returns them to the OS and pays page faults to get them back.

@@ -3,3 +3,6 @@
 /checkpoints
 __pycache__/
 .venv/
+
+# Private notes / local Claude Code context
+CLAUDE.local.md

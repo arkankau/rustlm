@@ -14,8 +14,7 @@ use crate::data::{CharTokenizer, Dataset, Split};
 use crate::model::{Gpt, GptConfig};
 use crate::optim::{clip_grad_norm, cosine_lr, AdamW};
 
-/// Every knob of a training run. Also the CLI flags of the `train` binary, and saved
-/// next to the checkpoint as `train_config.json` so runs are reproducible.
+/// Training hyperparameters (also the `train` CLI flags), saved as `train_config.json`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, clap::Args)]
 pub struct TrainConfig {
     /// Transformer blocks.
@@ -95,7 +94,6 @@ impl Default for TrainConfig {
     }
 }
 
-/// What a finished run reports back.
 #[derive(Debug, Clone)]
 pub struct TrainSummary {
     pub initial_val_loss: f32,
@@ -104,17 +102,15 @@ pub struct TrainSummary {
     pub seconds: f64,
 }
 
-/// Mean loss over `cfg.eval_iters` batches of each split. Uses a fixed seed so every
-/// evaluation sees the same batches and the curve isn't dominated by sampling noise.
+/// Mean train and val loss over `cfg.eval_iters` batches, with a fixed seed.
 pub fn estimate_loss(model: &Gpt, data: &Dataset, cfg: &TrainConfig, seq: usize) -> (f32, f32) {
     let _guard = no_grad();
     let mut rng = StdRng::seed_from_u64(cfg.seed ^ 0x5EED_E7A1);
     let mut mean = |split| {
-        let total: f32 = (0..cfg.eval_iters)
-            .map(|_| {
-                let (x, y) = data.batch(split, cfg.batch_size, seq, &mut rng);
-                model.loss(&x, &y, cfg.batch_size, seq).item()
-            })
+        let total: f32 = data
+            .batches(split, cfg.batch_size, seq, &mut rng)
+            .take(cfg.eval_iters)
+            .map(|(x, y)| model.loss(&x, &y, cfg.batch_size, seq).item())
             .sum();
         total / cfg.eval_iters.max(1) as f32
     };
@@ -122,9 +118,6 @@ pub fn estimate_loss(model: &Gpt, data: &Dataset, cfg: &TrainConfig, seq: usize)
 }
 
 /// Trains on `text`, writing checkpoints and CSV logs into `out_dir`.
-///
-/// With `init_from`, starts from that checkpoint's weights (its model shape and
-/// tokenizer win over `cfg`); otherwise initialises a new model.
 pub fn train(text: &str, out_dir: &Path, cfg: &TrainConfig, init_from: Option<&Path>) -> io::Result<TrainSummary> {
     let mut rng = StdRng::seed_from_u64(cfg.seed);
     let (model, tokenizer) = match init_from {
@@ -184,6 +177,7 @@ pub fn train(text: &str, out_dir: &Path, cfg: &TrainConfig, init_from: Option<&P
     let mut final_train_loss = f32::NAN;
     let eval_interval = cfg.eval_interval.max(1);
     let log_interval = cfg.log_interval.max(1);
+    let mut train_batches = data.batches(Split::Train, cfg.batch_size, seq, &mut rng);
 
     for step in 0..=cfg.max_steps {
         if step % eval_interval == 0 || step == cfg.max_steps {
@@ -208,7 +202,7 @@ pub fn train(text: &str, out_dir: &Path, cfg: &TrainConfig, init_from: Option<&P
 
         let t0 = Instant::now();
         let lr = cosine_lr(step, cfg.warmup_steps, cfg.max_steps, cfg.lr, cfg.min_lr);
-        let (x, y) = data.batch(Split::Train, cfg.batch_size, seq, &mut rng);
+        let (x, y) = train_batches.next().expect("the batch iterator never ends");
         let loss = model.loss(&x, &y, cfg.batch_size, seq);
         let loss_value = loss.item();
         if !loss_value.is_finite() {

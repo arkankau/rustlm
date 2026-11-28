@@ -1,4 +1,4 @@
-//! Character-level tokenizer and the train/val batch sampler.
+//! Character tokenizer and batch sampling.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -6,8 +6,7 @@ use std::fmt;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 
-/// Maps each distinct character of the training text to an id (sorted by codepoint,
-/// so the vocabulary is deterministic).
+/// One id per distinct character, sorted by codepoint.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(from = "TokenizerFile", into = "TokenizerFile")]
 pub struct CharTokenizer {
@@ -15,7 +14,7 @@ pub struct CharTokenizer {
     index: HashMap<char, usize>,
 }
 
-/// On-disk form (`tokenizer.json`): `{"type": "char", "vocab": ["\n", " ", "!", ...]}`.
+/// `tokenizer.json`: `{"type": "char", "vocab": [...]}`.
 #[derive(Serialize, Deserialize)]
 struct TokenizerFile {
     #[serde(rename = "type")]
@@ -25,17 +24,16 @@ struct TokenizerFile {
 
 impl From<TokenizerFile> for CharTokenizer {
     fn from(f: TokenizerFile) -> Self {
-        CharTokenizer::from_vocab(f.vocab.iter().filter_map(|s| s.chars().next()).collect())
+        Self::from_vocab(f.vocab.iter().filter_map(|s| s.chars().next()).collect())
     }
 }
 
 impl From<CharTokenizer> for TokenizerFile {
     fn from(t: CharTokenizer) -> Self {
-        TokenizerFile { kind: "char".into(), vocab: t.vocab.iter().map(|c| c.to_string()).collect() }
+        Self { kind: "char".into(), vocab: t.vocab.iter().map(|c| c.to_string()).collect() }
     }
 }
 
-/// A prompt contained a character the model has never seen.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UnknownChar(pub char);
 
@@ -52,12 +50,12 @@ impl CharTokenizer {
         let mut vocab: Vec<char> = text.chars().collect();
         vocab.sort_unstable();
         vocab.dedup();
-        CharTokenizer::from_vocab(vocab)
+        Self::from_vocab(vocab)
     }
 
     pub fn from_vocab(vocab: Vec<char>) -> Self {
         let index = vocab.iter().enumerate().map(|(i, &c)| (c, i)).collect();
-        CharTokenizer { vocab, index }
+        Self { vocab, index }
     }
 
     pub fn vocab_size(&self) -> usize {
@@ -79,19 +77,24 @@ pub enum Split {
     Val,
 }
 
-/// A tokenised corpus split into a training prefix and a validation suffix.
+/// Training prefix and validation suffix of a tokenised corpus.
 pub struct Dataset {
     pub train: Vec<usize>,
     pub val: Vec<usize>,
 }
 
+impl fmt::Debug for Dataset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Dataset").field("train_tokens", &self.train.len()).field("val_tokens", &self.val.len()).finish()
+    }
+}
+
 impl Dataset {
-    /// The last `val_fraction` of the tokens become the validation set.
     pub fn new(tokens: Vec<usize>, val_fraction: f64) -> Self {
         let n_train = ((1.0 - val_fraction) * tokens.len() as f64) as usize;
         let mut train = tokens;
         let val = train.split_off(n_train);
-        Dataset { train, val }
+        Self { train, val }
     }
 
     pub fn split(&self, split: Split) -> &[usize] {
@@ -101,8 +104,7 @@ impl Dataset {
         }
     }
 
-    /// `batch` random windows of `seq + 1` tokens: inputs are the first `seq`, targets
-    /// the same window shifted by one. Both are row-major `[batch, seq]`.
+    /// Random `[batch, seq]` inputs and targets (the inputs shifted by one).
     pub fn batch(&self, split: Split, batch: usize, seq: usize, rng: &mut impl Rng) -> (Vec<usize>, Vec<usize>) {
         let data = self.split(split);
         assert!(data.len() > seq + 1, "{split:?} split has {} tokens, need more than {}", data.len(), seq + 1);
@@ -114,6 +116,28 @@ impl Dataset {
             y.extend_from_slice(&data[start + 1..start + seq + 1]);
         }
         (x, y)
+    }
+
+    /// Endless iterator of [`Dataset::batch`]es.
+    pub fn batches<'a, R: Rng>(&'a self, split: Split, batch: usize, seq: usize, rng: &'a mut R) -> Batches<'a, R> {
+        Batches { data: self, split, batch, seq, rng }
+    }
+}
+
+#[derive(Debug)]
+pub struct Batches<'a, R> {
+    data: &'a Dataset,
+    split: Split,
+    batch: usize,
+    seq: usize,
+    rng: &'a mut R,
+}
+
+impl<R: Rng> Iterator for Batches<'_, R> {
+    type Item = (Vec<usize>, Vec<usize>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        Some(self.data.batch(self.split, self.batch, self.seq, &mut *self.rng))
     }
 }
 
@@ -146,5 +170,17 @@ mod tests {
             assert_eq!(xi + 1, *yi, "target is the next token");
         }
         assert!(x.iter().all(|&t| t < 90), "train batches never touch validation data");
+    }
+
+    #[test]
+    fn batch_iterator_matches_repeated_batch_calls() {
+        let ds = Dataset::new((0..200).collect(), 0.1);
+        let mut rng_a = StdRng::seed_from_u64(1);
+        let mut rng_b = StdRng::seed_from_u64(1);
+        let from_iter: Vec<_> = ds.batches(Split::Val, 2, 4, &mut rng_a).take(3).collect();
+        let from_calls: Vec<_> = (0..3).map(|_| ds.batch(Split::Val, 2, 4, &mut rng_b)).collect();
+        assert_eq!(from_iter, from_calls, "same RNG stream, same batches");
+        assert!(from_iter.iter().all(|(x, _)| x.iter().all(|&t| t >= 180)), "val batches stay in the val split");
+        assert_eq!(format!("{ds:?}"), "Dataset { train_tokens: 180, val_tokens: 20 }");
     }
 }

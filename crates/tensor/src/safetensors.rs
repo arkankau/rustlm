@@ -1,17 +1,5 @@
-//! Reader/writer for the [safetensors](https://github.com/huggingface/safetensors) format.
-//!
-//! Layout of a file:
-//!
-//! ```text
-//! [u64 little-endian: N][N bytes of JSON header][raw tensor bytes]
-//! header = { "<name>": {"dtype": "F32", "shape": [..], "data_offsets": [begin, end]}, ...,
-//!            "__metadata__": {"<key>": "<value>", ...} }
-//! ```
-//!
-//! Hugging Face ships GPT-2 as `model.safetensors`, and the training crate writes its
-//! checkpoints in the same format with the same tensor names, so one loader can read
-//! both. This module copies the data into owned [`Tensor`]s; a zero-copy, mmap-backed
-//! reader can parse the same header and borrow the bytes instead.
+//! Reader/writer for the safetensors format (`[u64 N][N-byte JSON header][raw data]`),
+//! which GPT-2's weights and our checkpoints both use.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -24,7 +12,6 @@ use crate::Tensor;
 
 const METADATA_KEY: &str = "__metadata__";
 
-/// The contents of a safetensors file.
 #[derive(Debug, Default)]
 pub struct SafeTensors {
     pub tensors: BTreeMap<String, Tensor>,
@@ -32,13 +19,12 @@ pub struct SafeTensors {
 }
 
 impl SafeTensors {
-    /// Removes and returns a tensor, with a helpful error if it is missing.
+    /// Removes and returns a tensor, or errors if it is missing.
     pub fn take(&mut self, name: &str) -> io::Result<Tensor> {
         self.tensors.remove(name).ok_or_else(|| invalid(format!("missing tensor '{name}'")))
     }
 }
 
-/// Encodes named tensors (in the given order) plus string metadata as safetensors bytes.
 pub fn serialize(tensors: &[(&str, &Tensor)], metadata: &BTreeMap<String, String>) -> Vec<u8> {
     let mut header = Map::new();
     if !metadata.is_empty() {
@@ -54,7 +40,7 @@ pub fn serialize(tensors: &[(&str, &Tensor)], metadata: &BTreeMap<String, String
         offset += bytes;
     }
     let mut header_bytes = serde_json::to_vec(&Value::Object(header)).expect("header is valid JSON");
-    // Pad with spaces so the tensor data starts 8-byte aligned (as the reference implementation does).
+    // Pad so the tensor data starts 8-byte aligned.
     while !header_bytes.len().is_multiple_of(8) {
         header_bytes.push(b' ');
     }
@@ -75,7 +61,7 @@ pub fn save(
     metadata: &BTreeMap<String, String>,
 ) -> io::Result<()> {
     let bytes = serialize(tensors, metadata);
-    // Write to a temp file then rename, so a crash mid-save never leaves a truncated checkpoint.
+    // Write then rename, so a crash never leaves a truncated file.
     let path = path.as_ref();
     let tmp = path.with_extension("safetensors.tmp");
     let mut f = fs::File::create(&tmp)?;
@@ -84,7 +70,7 @@ pub fn save(
     fs::rename(&tmp, path)
 }
 
-/// Parses safetensors bytes. Only `F32` tensors are supported.
+/// Only `F32` tensors are supported.
 pub fn deserialize(bytes: &[u8]) -> io::Result<SafeTensors> {
     if bytes.len() < 8 {
         return Err(invalid("file too short for safetensors header".into()));
@@ -171,7 +157,6 @@ mod tests {
 
     #[test]
     fn reads_hand_written_file() {
-        // A file built byte-by-byte the way the Python `safetensors` package writes it.
         let header = br#"{"x":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}"#;
         let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
         bytes.extend_from_slice(header);

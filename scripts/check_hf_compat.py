@@ -1,9 +1,4 @@
-"""Loads a checkpoint written by the Rust trainer into Hugging Face's `GPT2LMHeadModel`.
-
-Checks that HF computes the same logits as our reference implementation (which the
-Rust test suite verifies against the Rust model), then samples text with HF. This
-shows the trained model is a genuine GPT-2-format checkpoint: the same files an
-inference program would load for the real GPT-2.
+"""Loads a Rust-trained checkpoint into HF's GPT2LMHeadModel, checks logits, and samples.
 
     pip install torch safetensors transformers
     python scripts/check_hf_compat.py checkpoints/shakespeare

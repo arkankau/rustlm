@@ -1,32 +1,20 @@
-//! Forward and backward kernels for the GPT building blocks.
-//!
-//! These are *functional*: they take tensors and return tensors (plus whatever the
-//! backward pass needs to remember). The training crate wraps each forward/backward
-//! pair as a single node in its autograd graph; the inference program only needs the
-//! forward halves.
-//!
-//! Shapes follow GPT-2 conventions: activations are `[B, T, C]`, the fused QKV
-//! projection is `[B, T, 3C]` laid out as `[q | k | v]`, and every op that works
-//! "per row" treats all leading dims as rows.
+//! Forward and backward kernels for the GPT building blocks. Row-wise ops treat all
+//! leading dims as rows.
 
 use rayon::prelude::*;
 
 use crate::kernels::{axpy, dot};
 use crate::Tensor;
 
-/// Rows per rayon task for row-wise kernels (layer norm, softmax, ...).
 const ROWS_PER_TASK: usize = 32;
 
-// ---------------------------------------------------------------- layer norm
-
-/// Per-row statistics saved by [`layer_norm`] for the backward pass.
 #[derive(Clone, Debug)]
 pub struct LayerNormCache {
     pub mean: Vec<f32>,
     pub rstd: Vec<f32>,
 }
 
-/// Normalises each row of `x` (over the last dim) then applies `weight * x + bias`.
+/// Layer norm over the last dim, returning the per-row stats the backward pass needs.
 pub fn layer_norm(x: &Tensor, weight: &Tensor, bias: &Tensor, eps: f32) -> (Tensor, LayerNormCache) {
     let c = x.last_dim();
     let rows = x.leading_dims();
@@ -69,8 +57,7 @@ pub fn layer_norm_backward(
         .zip(cache.mean.par_iter().zip(cache.rstd.par_iter()))
         .with_min_len(ROWS_PER_TASK)
         .for_each(|(((dxr, xr), dor), (&mu, &rs))| {
-            // With n = normalised x and g = dout * w:
-            // dx = rstd * (g - mean(g) - n * mean(g * n))
+            // dx = rstd * (g - mean(g) - n * mean(g * n)), with n = normalised x, g = dout * w
             let mut g_mean = 0.0;
             let mut gn_mean = 0.0;
             for i in 0..c {
@@ -98,19 +85,13 @@ pub fn layer_norm_backward(
     (Tensor::new(dx, x.shape()), Tensor::new(dw, &[c]), Tensor::new(db, &[c]))
 }
 
-// ---------------------------------------------------------------------- GELU
-
 const GELU_SCALE: f32 = 0.797_884_6; // sqrt(2 / pi)
 const GELU_CUBIC: f32 = 0.044_715;
 
-/// Elements per rayon task for elementwise kernels.
 const ELEMS_PER_TASK: usize = 4096;
 
-/// GELU, tanh approximation (what GPT-2 calls `gelu_new`):
-/// `0.5 x (1 + tanh(u))` with `u = sqrt(2/pi) (x + 0.044715 x^3)`.
-///
-/// Computed via the identity `0.5 (1 + tanh(u)) = sigmoid(2u)`, which needs one `exp`
-/// instead of a (much slower) `tanh`.
+/// GELU, tanh approximation (GPT-2's `gelu_new`), computed as `x * sigmoid(2u)` because
+/// `exp` is much faster than `tanh`.
 pub fn gelu(x: &Tensor) -> Tensor {
     let mut out = x.clone();
     out.data_mut().par_chunks_mut(ELEMS_PER_TASK).for_each(|chunk| {
@@ -122,7 +103,6 @@ pub fn gelu(x: &Tensor) -> Tensor {
     out
 }
 
-/// With `s = sigmoid(2u)`: `d/dx gelu = s + 2 x s (1 - s) du/dx`.
 pub fn gelu_backward(dout: &Tensor, x: &Tensor) -> Tensor {
     x.assert_same_shape(dout, "gelu_backward");
     let mut dx = dout.clone();
@@ -139,9 +119,7 @@ pub fn gelu_backward(dout: &Tensor, x: &Tensor) -> Tensor {
     dx
 }
 
-// ------------------------------------------------------------------- softmax
-
-/// Numerically stable in-place softmax of one row.
+/// Numerically stable in-place softmax.
 pub fn softmax_inplace(row: &mut [f32]) {
     let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let mut sum = 0.0;
@@ -153,7 +131,6 @@ pub fn softmax_inplace(row: &mut [f32]) {
     row.iter_mut().for_each(|v| *v *= inv);
 }
 
-/// Softmax over the last dim.
 pub fn softmax(x: &Tensor) -> Tensor {
     let mut out = x.clone();
     let c = x.last_dim();
@@ -161,20 +138,14 @@ pub fn softmax(x: &Tensor) -> Tensor {
     out
 }
 
-// ---------------------------------------------------------- self-attention
-
-/// Causal multi-head self-attention on a fused QKV tensor.
-///
-/// `qkv` is `[B, T, 3C]` (the output of the `c_attn` projection). Returns the
-/// attention output `[B, T, C]` (heads concatenated, before `c_proj`) and the
-/// attention probabilities `[B, n_head, T, T]`, which the backward pass needs.
+/// Causal multi-head attention: `qkv [B, T, 3C]` -> (output `[B, T, C]`, probabilities
+/// `[B, n_head, T, T]`).
 pub fn causal_attention(qkv: &Tensor, n_head: usize) -> (Tensor, Tensor) {
     let (b, t, c) = qkv_dims(qkv, n_head);
     let hs = c / n_head;
     let scale = 1.0 / (hs as f32).sqrt();
     let mut out = vec![0.0; b * t * c];
     let mut att = vec![0.0; b * n_head * t * t];
-    // One task per sequence in the batch; each writes a disjoint slice of out/att.
     out.par_chunks_mut(t * c).zip(att.par_chunks_mut(n_head * t * t)).zip(qkv.data().par_chunks(t * 3 * c)).for_each(
         |((out_b, att_b), qkv_b)| {
             let q = |i: usize, h: usize| &qkv_b[i * 3 * c + h * hs..][..hs];
@@ -189,7 +160,7 @@ pub fn causal_attention(qkv: &Tensor, n_head: usize) -> (Tensor, Tensor) {
                         *score = dot(qi, k(j, h)) * scale;
                     }
                     softmax_inplace(&mut row[..=i]);
-                    // row[i+1..] stays zero: the causal mask.
+                    // row[i+1..] stays zero (causal mask).
                     let o = &mut out_b[i * c + h * hs..][..hs];
                     for (j, &p) in row[..=i].iter().enumerate() {
                         axpy(p, v(j, h), o);
@@ -201,7 +172,7 @@ pub fn causal_attention(qkv: &Tensor, n_head: usize) -> (Tensor, Tensor) {
     (Tensor::new(out, &[b, t, c]), Tensor::new(att, &[b, n_head, t, t]))
 }
 
-/// Gradient of [`causal_attention`] with respect to its `qkv` input.
+/// Gradient of [`causal_attention`] with respect to `qkv`.
 pub fn causal_attention_backward(dout: &Tensor, qkv: &Tensor, att: &Tensor, n_head: usize) -> Tensor {
     let (b, t, c) = qkv_dims(qkv, n_head);
     assert_eq!(dout.shape(), &[b, t, c], "attention backward: dout shape");
@@ -221,18 +192,16 @@ pub fn causal_attention_backward(dout: &Tensor, qkv: &Tensor, att: &Tensor, n_he
                 for i in 0..t {
                     let att_row = &att_b[h * t * t + i * t..][..=i];
                     let do_i = &dout_b[i * c + h * hs..][..hs];
-                    // out_i = sum_j att[i,j] v_j  =>  datt[i,j] = do_i . v_j,  dv_j += att[i,j] do_i
                     for j in 0..=i {
                         datt[j] = dot(do_i, &qkv_b[j * 3 * c + v_off..][..hs]);
                         axpy(att_row[j], do_i, &mut dqkv_b[j * 3 * c + v_off..][..hs]);
                     }
-                    // Softmax backward: dpre[j] = att[j] * (datt[j] - sum_k att[k] datt[k]).
+                    // Softmax backward: dpre[j] = att[j] * (datt[j] - sum_k att[k] datt[k])
                     let s = dot(att_row, &datt[..=i]);
                     let q_i = &qkv_b[i * 3 * c + q_off..][..hs];
                     dq.fill(0.0);
                     for j in 0..=i {
                         let dpre = att_row[j] * (datt[j] - s) * scale;
-                        // pre[i,j] = scale * q_i . k_j
                         axpy(dpre, &qkv_b[j * 3 * c + k_off..][..hs], &mut dq);
                         axpy(dpre, q_i, &mut dqkv_b[j * 3 * c + k_off..][..hs]);
                     }
@@ -253,11 +222,8 @@ fn qkv_dims(qkv: &Tensor, n_head: usize) -> (usize, usize, usize) {
     (s[0], s[1], c)
 }
 
-// ------------------------------------------------------------- cross-entropy
-
-/// Mean cross-entropy between `logits` (`[..., V]`, rows flattened) and integer
-/// `targets` (one per row). Returns the loss and the softmax probabilities, which
-/// are exactly what the backward pass needs.
+/// Mean cross-entropy of `logits [..., V]` against one target per row. Also returns the
+/// softmax probabilities for the backward pass.
 pub fn cross_entropy(logits: &Tensor, targets: &[usize]) -> (f32, Tensor) {
     let v = logits.last_dim();
     let rows = logits.leading_dims();
@@ -270,7 +236,7 @@ pub fn cross_entropy(logits: &Tensor, targets: &[usize]) -> (f32, Tensor) {
         .with_min_len(ROWS_PER_TASK)
         .map(|(row, &target)| {
             assert!(target < v, "cross_entropy: target {target} >= vocab {v}");
-            // loss = logsumexp(row) - row[target], computed before row is overwritten.
+            // logsumexp(row) - row[target]
             let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             let sum_exp: f32 = row.iter().map(|&x| (x - max).exp()).sum();
             let loss = (max + sum_exp.ln() - row[target]) as f64;
@@ -281,7 +247,6 @@ pub fn cross_entropy(logits: &Tensor, targets: &[usize]) -> (f32, Tensor) {
     ((total / rows as f64) as f32, probs)
 }
 
-/// `dlogits = (probs - onehot(targets)) * dloss / rows`.
 pub fn cross_entropy_backward(probs: &Tensor, targets: &[usize], dloss: f32) -> Tensor {
     let v = probs.last_dim();
     let scale = dloss / probs.leading_dims() as f32;
@@ -293,9 +258,7 @@ pub fn cross_entropy_backward(probs: &Tensor, targets: &[usize], dloss: f32) -> 
     d
 }
 
-// ----------------------------------------------------------------- embedding
-
-/// Gathers rows of `table` (`[V, C]`): output `[ids.len(), C]`.
+/// Gathers rows of `table [V, C]` -> `[ids.len(), C]`.
 pub fn embedding(table: &Tensor, ids: &[usize]) -> Tensor {
     let (vocab, c) = table.dims2();
     let mut out = Vec::with_capacity(ids.len() * c);
@@ -306,7 +269,6 @@ pub fn embedding(table: &Tensor, ids: &[usize]) -> Tensor {
     Tensor::new(out, &[ids.len(), c])
 }
 
-/// Scatter-adds `dout` rows back into a `[vocab, C]` gradient table.
 pub fn embedding_backward(dout: &Tensor, ids: &[usize], vocab: usize) -> Tensor {
     let c = dout.last_dim();
     let mut d = vec![0.0; vocab * c];
@@ -321,8 +283,7 @@ mod tests {
     use super::*;
     use rand::{rngs::StdRng, SeedableRng};
 
-    /// Checks `analytic` against central finite differences of
-    /// `L(x) = sum(f(x) * upstream)`, evaluated in f64 to limit rounding noise.
+    /// Central finite differences of `sum(f(x) * upstream)`, evaluated in f64.
     fn check_grad(x: &Tensor, upstream: &Tensor, analytic: &Tensor, f: impl Fn(&Tensor) -> Tensor) {
         let loss =
             |t: &Tensor| -> f64 { f(t).data().iter().zip(upstream.data()).map(|(&a, &b)| a as f64 * b as f64).sum() };
@@ -371,7 +332,7 @@ mod tests {
     fn gelu_values_and_grad() {
         let x = Tensor::new(vec![-3.0, -1.0, 0.0, 0.5, 2.0], &[5]);
         let y = gelu(&x);
-        // Reference values from torch.nn.functional.gelu(x, approximate="tanh").
+        // torch.nn.functional.gelu(x, approximate="tanh")
         let expected = [-0.0036374, -0.158_808, 0.0, 0.345_714, 1.9545977];
         for (a, b) in y.data().iter().zip(expected) {
             assert!((a - b).abs() < 1e-5, "{a} vs {b}");
@@ -388,7 +349,6 @@ mod tests {
         assert!((p.data()[3] - 1.0 / 3.0).abs() < 1e-6, "large logits stay finite");
     }
 
-    /// Plain attention written the obvious way, as a reference.
     fn naive_attention(qkv: &Tensor, n_head: usize) -> Tensor {
         let (b, t, c3) = (qkv.shape()[0], qkv.shape()[1], qkv.shape()[2]);
         let c = c3 / 3;
@@ -424,11 +384,9 @@ mod tests {
         let qkv = Tensor::randn(&[2, 5, 3 * 8], 1.0, &mut rng);
         let (out, att) = causal_attention(&qkv, 2);
         assert!(out.allclose(&naive_attention(&qkv, 2), 1e-5, 1e-5));
-        // Future positions get zero weight and each row is a distribution.
         assert_eq!(att.at(&[1, 1, 2, 3]), 0.0);
         let row: f32 = (0..5).map(|j| att.at(&[0, 1, 4, j])).sum();
         assert!((row - 1.0).abs() < 1e-6);
-        // Changing a later token must not change earlier outputs.
         let mut qkv2 = qkv.clone();
         let idx = qkv2.flat_index(&[0, 4, 3]);
         qkv2.data_mut()[idx] += 1.0;
@@ -452,7 +410,6 @@ mod tests {
 
     #[test]
     fn cross_entropy_value_and_grad() {
-        // Uniform logits => loss = ln(V).
         let (loss, _) = cross_entropy(&Tensor::zeros(&[3, 4]), &[0, 1, 3]);
         assert!((loss - 4f32.ln()).abs() < 1e-6);
 

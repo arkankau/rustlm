@@ -1,9 +1,6 @@
-//! `sample`: generates text from a trained checkpoint (streamed as it is produced).
-//!
-//! ```text
-//! cargo run --release -p train --bin sample -- --prompt "ROMEO:" --tokens 500
-//! ```
+//! Streams text generated from a trained checkpoint.
 
+use std::error::Error;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -12,9 +9,6 @@ use clap::Parser;
 use rand::{rngs::StdRng, SeedableRng};
 use train::{checkpoint, no_grad};
 
-// The autograd graph allocates and frees many large activation buffers every step.
-// mimalloc reuses them; glibc's malloc returns them to the OS and pays page faults
-// to get them back (about 30% slower per step).
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
@@ -41,36 +35,32 @@ struct Args {
 }
 
 fn main() -> ExitCode {
-    let args = Args::parse();
-    let (model, tokenizer) = match checkpoint::load(&args.checkpoint) {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!("error: loading {}: {e}", args.checkpoint.display());
-            return ExitCode::FAILURE;
-        }
-    };
-    let mut tokens = match tokenizer.encode(&args.prompt) {
-        Ok(t) if !t.is_empty() => t,
-        Ok(_) => {
-            eprintln!("error: prompt must not be empty");
-            return ExitCode::FAILURE;
-        }
+    match run(Args::parse()) {
+        Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e}");
-            return ExitCode::FAILURE;
+            ExitCode::FAILURE
         }
-    };
+    }
+}
+
+fn run(args: Args) -> Result<(), Box<dyn Error>> {
+    let (model, tokenizer) =
+        checkpoint::load(&args.checkpoint).map_err(|e| format!("loading {}: {e}", args.checkpoint.display()))?;
+    let mut tokens = tokenizer.encode(&args.prompt)?;
+    if tokens.is_empty() {
+        return Err("prompt must not be empty".into());
+    }
     let mut rng = StdRng::seed_from_u64(args.seed);
     let top_k = (args.top_k > 0).then_some(args.top_k);
     let _guard = no_grad();
     let mut stdout = std::io::stdout().lock();
-    write!(stdout, "{}", args.prompt).ok();
+    write!(stdout, "{}", args.prompt)?;
     for _ in 0..args.tokens {
-        // Generate one token at a time so output streams to the terminal.
         tokens = model.generate(&tokens, 1, args.temperature, top_k, &mut rng);
-        write!(stdout, "{}", tokenizer.decode(&tokens[tokens.len() - 1..])).ok();
-        stdout.flush().ok();
+        write!(stdout, "{}", tokenizer.decode(&tokens[tokens.len() - 1..]))?;
+        stdout.flush()?;
     }
-    writeln!(stdout).ok();
-    ExitCode::SUCCESS
+    writeln!(stdout)?;
+    Ok(())
 }

@@ -1,9 +1,4 @@
-//! Times the kernels at the shapes a training step uses.
-//!
-//! ```text
-//! cargo run --release -p tensor --example bench            # default: B=32, T=128, C=128
-//! cargo run --release -p tensor --example bench -- 16 64 128
-//! ```
+//! Kernel timings at training shapes: `cargo run --release -p tensor --example bench [-- B T C]`.
 
 use std::time::Instant;
 

@@ -1,9 +1,7 @@
-//! `train`: trains a GPT-style character model on a text file.
-//!
-//! ```text
-//! cargo run --release -p train -- --data data/tinyshakespeare.txt --out checkpoints/shakespeare
-//! ```
+//! Trains a character-level GPT on a text file.
 
+use std::error::Error;
+use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -12,9 +10,7 @@ use rand::{rngs::StdRng, SeedableRng};
 use train::checkpoint;
 use train::trainer::{self, TrainConfig};
 
-// The autograd graph allocates and frees many large activation buffers every step.
-// mimalloc reuses them; glibc's malloc returns them to the OS and pays page faults
-// to get them back (about 30% slower per step).
+// glibc returns freed activation buffers to the OS each step; mimalloc reuses them (~30% faster).
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
@@ -41,25 +37,23 @@ struct Args {
 }
 
 fn main() -> ExitCode {
-    let args = Args::parse();
-    if let Some(n) = args.threads {
-        rayon::ThreadPoolBuilder::new().num_threads(n).build_global().expect("thread pool already initialised");
-    }
-    let text = match std::fs::read_to_string(&args.data) {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("error: can't read {}: {e}", args.data.display());
-            eprintln!("hint: run scripts/download_shakespeare.sh to fetch the dataset");
-            return ExitCode::FAILURE;
-        }
-    };
-    let summary = match trainer::train(&text, &args.out, &args.config, args.init_from.as_deref()) {
-        Ok(s) => s,
+    match run(Args::parse()) {
+        Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e}");
-            return ExitCode::FAILURE;
+            ExitCode::FAILURE
         }
-    };
+    }
+}
+
+fn run(args: Args) -> Result<(), Box<dyn Error>> {
+    if let Some(n) = args.threads {
+        rayon::ThreadPoolBuilder::new().num_threads(n).build_global()?;
+    }
+    let text = fs::read_to_string(&args.data).map_err(|e| {
+        format!("can't read {}: {e} (run scripts/download_shakespeare.sh to fetch the dataset)", args.data.display())
+    })?;
+    let summary = trainer::train(&text, &args.out, &args.config, args.init_from.as_deref())?;
     println!(
         "done in {:.1} min | val loss {:.4} -> {:.4} (best) | checkpoint: {}",
         summary.seconds / 60.0,
@@ -69,17 +63,11 @@ fn main() -> ExitCode {
     );
 
     if args.sample_tokens > 0 {
-        let (model, tokenizer) = match checkpoint::load(&args.out) {
-            Ok(m) => m,
-            Err(e) => {
-                eprintln!("error: reloading checkpoint: {e}");
-                return ExitCode::FAILURE;
-            }
-        };
+        let (model, tokenizer) = checkpoint::load(&args.out)?;
         let prompt = tokenizer.encode("\n").unwrap_or_else(|_| vec![0]);
         let mut rng = StdRng::seed_from_u64(args.config.seed);
         let out = model.generate(&prompt, args.sample_tokens, 0.8, Some(40), &mut rng);
         println!("\n--- sample (temperature 0.8, top-k 40) ---{}", tokenizer.decode(&out));
     }
-    ExitCode::SUCCESS
+    Ok(())
 }

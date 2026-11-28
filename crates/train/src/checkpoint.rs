@@ -1,17 +1,5 @@
-//! Saving and loading trained models.
-//!
-//! A checkpoint is a directory laid out like a Hugging Face GPT-2 model:
-//!
-//! ```text
-//! checkpoints/shakespeare/
-//!   config.json        # GPT-2 config keys (vocab_size, n_positions, n_embd, n_layer, n_head, ...)
-//!   model.safetensors  # F32 weights named exactly like GPT-2's (wte.weight, h.0.attn.c_attn.weight, ...)
-//!   tokenizer.json     # {"type": "char", "vocab": [...]}
-//! ```
-//!
-//! Because the config and weights use GPT-2's names and layouts, the inference program
-//! can load this directory with the same code path it uses for the real GPT-2, and only
-//! needs `tokenizer.json` to pick the character tokenizer instead of BPE.
+//! Checkpoints use the Hugging Face GPT-2 layout (`config.json`, `model.safetensors`) plus
+//! `tokenizer.json`.
 
 use std::fs;
 use std::io;
@@ -31,7 +19,7 @@ pub const TOKENIZER_FILE: &str = "tokenizer.json";
 pub fn save(dir: &Path, model: &Gpt, tokenizer: &CharTokenizer) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     let c = &model.config;
-    // Extra keys make the file a valid HF GPT2Config (n_ctx, activation, no dropout, tied head).
+    // The extra keys make this a valid HF GPT2Config.
     let config = json!({
         "model_type": "gpt2",
         "architectures": ["GPT2LMHeadModel"],
@@ -47,7 +35,6 @@ pub fn save(dir: &Path, model: &Gpt, tokenizer: &CharTokenizer) -> io::Result<()
         "embd_pdrop": 0.0,
         "attn_pdrop": 0.0,
         "tie_word_embeddings": true,
-        // GPT-2's defaults (50256) are outside a character vocabulary.
         "bos_token_id": null,
         "eos_token_id": null,
         "tokenizer": "char",
@@ -70,7 +57,6 @@ pub fn load_config(dir: &Path) -> io::Result<GptConfig> {
 pub fn load(dir: &Path) -> io::Result<(Gpt, CharTokenizer)> {
     let config = load_config(dir)?;
     let tokenizer: CharTokenizer = serde_json::from_str(&fs::read_to_string(dir.join(TOKENIZER_FILE))?)?;
-    // Weights are overwritten immediately, so the init RNG doesn't matter.
     let model = Gpt::new(config, &mut StdRng::seed_from_u64(0));
     model.load_state(&mut safetensors::load(dir.join(WEIGHTS_FILE))?)?;
     Ok((model, tokenizer))

@@ -1,7 +1,5 @@
-//! Checks the Rust model against PyTorch: same weights and batch must give the same
-//! logits, loss, gradients for every parameter, and loss trajectory under AdamW.
-//!
-//! The fixture is produced by `scripts/gen_reference.py`.
+//! Compares logits, loss, gradients and AdamW steps with PyTorch
+//! (fixture from `scripts/gen_reference.py`).
 
 use std::path::Path;
 
@@ -17,7 +15,6 @@ fn as_ids(t: &Tensor) -> Vec<usize> {
     t.data().iter().map(|&x| x as usize).collect()
 }
 
-/// Asserts `|got - want| <= atol + rtol * |want|` elementwise, reporting the worst element.
 fn assert_close(name: &str, got: &Tensor, want: &Tensor, rtol: f32, atol: f32) {
     assert_eq!(got.shape(), want.shape(), "{name}: shape");
     let (mut worst, mut worst_i) = (0.0f32, 0);
@@ -44,14 +41,12 @@ fn matches_pytorch_forward_backward_and_adamw() {
     let opt_cfg: Value = serde_json::from_str(&st.metadata["optimizer"]).unwrap();
 
     let model = Gpt::new(config.clone(), &mut StdRng::seed_from_u64(0));
-    // Load weights by name; the fixture's extra entries (grads, inputs, ...) are left behind.
     model.load_state(&mut st).unwrap();
     let ids = st.take("ids").unwrap();
     let (batch, seq) = ids.dims2();
     let ids = as_ids(&ids);
     let targets = as_ids(&st.take("targets").unwrap());
 
-    // Forward.
     let logits = model.forward(&ids, batch, seq);
     let want_logits = st.take("logits").unwrap();
     eprintln!("logits: max |rust - torch| = {:.2e}", logits.value().max_abs_diff(&want_logits));
@@ -60,7 +55,6 @@ fn matches_pytorch_forward_backward_and_adamw() {
     let want_loss = st.take("loss").unwrap().data()[0];
     assert!((loss.item() - want_loss).abs() < 1e-5, "loss {} vs PyTorch {}", loss.item(), want_loss);
 
-    // Backward: every parameter's gradient.
     loss.backward();
     let mut worst_grad_diff = 0.0f32;
     for (name, param) in model.named_params() {
@@ -71,7 +65,6 @@ fn matches_pytorch_forward_backward_and_adamw() {
     }
     eprintln!("gradients: max |rust - torch| over all parameters = {worst_grad_diff:.2e}");
 
-    // A few AdamW steps with clipping on the same batch.
     let f = |k: &str| opt_cfg[k].as_f64().unwrap() as f32;
     let params = model.params();
     let mut opt = AdamW::new(params.clone(), f("weight_decay"));

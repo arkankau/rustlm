@@ -1,4 +1,4 @@
-//! The GPT model: GPT-2's architecture at whatever size the config asks for.
+//! GPT-2's architecture at any size.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -8,14 +8,13 @@ use serde::{Deserialize, Serialize};
 use tensor::{nn as F, safetensors::SafeTensors, Tensor};
 
 use crate::autograd::{no_grad, Var};
-use crate::layers::{Block, Embedding, Layer, LayerNorm};
+use crate::layers::{Block, Embedding, Layer, LayerNorm, Sequential};
 
-/// Model hyperparameters. Field names match Hugging Face's GPT-2 `config.json`, so
-/// the same struct deserialises both our checkpoints and the real GPT-2 config.
+/// Field names match Hugging Face's GPT-2 `config.json`, so this also reads GPT-2's config.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GptConfig {
     pub vocab_size: usize,
-    /// Maximum context length (a.k.a. block size).
+    /// Context length.
     pub n_positions: usize,
     pub n_embd: usize,
     pub n_layer: usize,
@@ -40,31 +39,33 @@ impl GptConfig {
     }
 }
 
+#[derive(Debug)]
 pub struct Gpt {
     pub config: GptConfig,
+    /// Also the (tied) LM head.
     pub wte: Embedding,
     pub wpe: Embedding,
-    /// The transformer blocks followed by the final layer norm, each with its
-    /// checkpoint name (`h.0`, `h.1`, ..., `ln_f`).
-    pub layers: Vec<(String, Box<dyn Layer>)>,
+    /// Blocks `h.0..h.{n_layer - 1}`, then the final layer norm `ln_f`.
+    pub layers: Sequential,
 }
 
 impl Gpt {
-    /// A freshly initialised model.
     pub fn new(config: GptConfig, rng: &mut impl Rng) -> Self {
         config.validate().expect("invalid GptConfig");
         let wte = Embedding::new(config.vocab_size, config.n_embd, 0.02, rng);
         let wpe = Embedding::new(config.n_positions, config.n_embd, 0.02, rng);
-        let mut layers: Vec<(String, Box<dyn Layer>)> = Vec::new();
+        let mut layers = Sequential::new();
         for i in 0..config.n_layer {
-            let block = Block::new(config.n_embd, config.n_head, config.n_layer, config.layer_norm_epsilon, rng);
-            layers.push((format!("h.{i}"), Box::new(block)));
+            layers.push(
+                format!("h.{i}"),
+                Block::new(config.n_embd, config.n_head, config.n_layer, config.layer_norm_epsilon, rng),
+            );
         }
-        layers.push(("ln_f".into(), Box::new(LayerNorm::new(config.n_embd, config.layer_norm_epsilon))));
-        Gpt { config, wte, wpe, layers }
+        layers.push("ln_f", LayerNorm::new(config.n_embd, config.layer_norm_epsilon));
+        Self { config, wte, wpe, layers }
     }
 
-    /// Logits `[batch, seq, vocab]` for row-major token ids `[batch, seq]`.
+    /// Token ids `[batch, seq]` -> logits `[batch, seq, vocab]`.
     pub fn forward(&self, ids: &[usize], batch: usize, seq: usize) -> Var {
         assert!(
             seq <= self.config.n_positions,
@@ -72,28 +73,20 @@ impl Gpt {
             self.config.n_positions
         );
         let positions: Vec<usize> = (0..batch).flat_map(|_| 0..seq).collect();
-        let mut x = self.wte.forward(ids, &[batch, seq]) + self.wpe.forward(&positions, &[batch, seq]);
-        for (_, layer) in &self.layers {
-            x = layer.forward(&x);
-        }
-        // LM head shares its weight with the token embedding (weight tying).
-        x.matmul_nt(&self.wte.weight)
+        let x = self.wte.forward(ids, &[batch, seq]) + self.wpe.forward(&positions, &[batch, seq]);
+        self.layers.forward(&x).matmul_nt(&self.wte.weight)
     }
 
-    /// Mean next-token cross-entropy.
     pub fn loss(&self, ids: &[usize], targets: &[usize], batch: usize, seq: usize) -> Var {
         self.forward(ids, batch, seq).cross_entropy(targets)
     }
 
-    /// Every trainable parameter with its GPT-2 checkpoint name.
     pub fn named_params(&self) -> Vec<(String, Var)> {
         let mut out = vec![
             ("wte.weight".to_string(), self.wte.weight.clone()),
             ("wpe.weight".to_string(), self.wpe.weight.clone()),
         ];
-        for (name, layer) in &self.layers {
-            layer.collect_params(name, &mut out);
-        }
+        self.layers.collect_params("", &mut out);
         out
     }
 
@@ -105,13 +98,11 @@ impl Gpt {
         self.params().iter().map(|p| p.value().numel()).sum()
     }
 
-    /// Snapshot of all weights, e.g. for saving.
     pub fn state_dict(&self) -> Vec<(String, Tensor)> {
         self.named_params().into_iter().map(|(n, p)| (n, p.value().clone())).collect()
     }
 
-    /// Overwrites every parameter from a safetensors file with matching names/shapes.
-    /// Extra tensors in the file (e.g. GPT-2's `attn.bias` mask buffers) are ignored.
+    /// Loads every parameter by name; extra tensors in the file are ignored.
     pub fn load_state(&self, st: &mut SafeTensors) -> io::Result<()> {
         for (name, param) in self.named_params() {
             let t = st.take(&name)?;
@@ -126,10 +117,7 @@ impl Gpt {
         Ok(())
     }
 
-    /// Autoregressively samples `max_new` tokens after `prompt`.
-    ///
-    /// `temperature` < 1 sharpens the distribution; `top_k` restricts sampling to the
-    /// k most likely tokens. A temperature of 0 means greedy decoding.
+    /// Samples `max_new` tokens after `prompt`. Temperature 0 is greedy decoding.
     pub fn generate(
         &self,
         prompt: &[usize],
@@ -151,13 +139,11 @@ impl Gpt {
         tokens
     }
 
-    /// Metadata stored in the checkpoint header alongside the weights.
     pub fn metadata(&self) -> BTreeMap<String, String> {
         BTreeMap::from([("format".to_string(), "pt".to_string())])
     }
 }
 
-/// Picks a token id from one row of logits.
 pub fn sample_logits(logits: &[f32], temperature: f32, top_k: Option<usize>, rng: &mut impl Rng) -> usize {
     if temperature <= 0.0 {
         return Tensor::new(logits.to_vec(), &[logits.len()]).argmax();
@@ -178,7 +164,7 @@ pub fn sample_logits(logits: &[f32], temperature: f32, top_k: Option<usize>, rng
             return i;
         }
     }
-    // Rounding can leave the total a hair under 1; fall back to the last valid token.
+    // Rounding can leave the total just under 1.
     scaled.iter().rposition(|&p| p > 0.0).unwrap_or(0)
 }
 

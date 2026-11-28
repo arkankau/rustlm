@@ -1,24 +1,15 @@
-//! Raw slice kernels: matrix multiply and transpose.
-//!
-//! All matrices are row-major. The matmul uses a register-blocked micro-kernel
-//! (an `MR x NR` tile of the output is accumulated in local arrays that LLVM keeps
-//! in SIMD registers) and splits the output rows across threads with rayon. The
-//! slices are plain `&[f32]` / `&mut [f32]`, which are `Send`/`Sync`, so this works
-//! even though the autograd graph that calls it uses single-threaded `Rc`.
+//! Row-major matrix kernels. The matmul accumulates `MR x NR` output tiles in registers
+//! and splits output rows across threads with rayon.
 
 use rayon::prelude::*;
 
-/// Rows of the output tile computed by one micro-kernel call.
 const MR: usize = 4;
-/// Columns of the output tile (two AVX2 vectors, one AVX-512 vector, four NEON vectors).
 const NR: usize = 16;
-/// Block of the shared dimension processed per pass (keeps a `KC x n` panel of B hot).
+/// Shared-dimension block size, so a `KC x n` panel of B stays in cache.
 const KC: usize = 256;
-/// Below this many multiply-adds, threading costs more than it saves.
 const PAR_THRESHOLD: usize = 1 << 15;
 
-/// Fused multiply-add when the target has it; plain `a * b + c` otherwise (calling
-/// `mul_add` without hardware FMA falls back to a slow libm routine).
+/// `a * b + c`, fused when the CPU has FMA (otherwise `mul_add` calls slow libm code).
 #[inline(always)]
 pub fn fmadd(a: f32, b: f32, c: f32) -> f32 {
     #[cfg(any(target_feature = "fma", target_arch = "aarch64"))]
@@ -31,7 +22,6 @@ pub fn fmadd(a: f32, b: f32, c: f32) -> f32 {
     }
 }
 
-/// Dot product with several independent accumulators so it vectorises.
 #[inline]
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     debug_assert_eq!(a.len(), b.len());
@@ -50,7 +40,7 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     sum
 }
 
-/// `y += alpha * x`
+/// `y += alpha * x`.
 #[inline]
 pub fn axpy(alpha: f32, x: &[f32], y: &mut [f32]) {
     debug_assert_eq!(x.len(), y.len());
@@ -59,16 +49,13 @@ pub fn axpy(alpha: f32, x: &[f32], y: &mut [f32]) {
     }
 }
 
-/// `c[m×n] = a[m×k] · b[k×n]` (overwrites `c`).
+/// `c[m×n] = a[m×k] · b[k×n]`.
 pub fn matmul(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize) {
     assert_eq!(a.len(), m * k, "matmul: a has wrong length");
     gemm::<false>(a, b, c, m, k, n);
 }
 
-/// `c[m×n] = a[m×k] · b[n×k]^T`
-///
-/// `b` is transposed up front so the hot loop reads it contiguously. In a linear layer
-/// `b` is a weight matrix, so this copy is small compared to the multiply.
+/// `c[m×n] = a[m×k] · b[n×k]^T`. `b` (usually a small weight matrix) is transposed first.
 pub fn matmul_nt(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize) {
     assert_eq!(b.len(), n * k, "matmul_nt: b has wrong length");
     let mut bt = vec![0.0; k * n];
@@ -76,22 +63,13 @@ pub fn matmul_nt(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usi
     matmul(a, &bt, c, m, k, n);
 }
 
-/// `c[m×n] = a[k×m]^T · b[k×n]`
-///
-/// The micro-kernel reads `a` in its stored layout (for each `p`, the `MR` values it
-/// needs are contiguous in row `p`), so no transpose is needed. This is the weight
-/// gradient `x^T · dy`, where `k` (batch × sequence) is large.
+/// `c[m×n] = a[k×m]^T · b[k×n]`, reading `a` in place (no transpose).
 pub fn matmul_tn(a: &[f32], b: &[f32], c: &mut [f32], k: usize, m: usize, n: usize) {
     assert_eq!(a.len(), k * m, "matmul_tn: a has wrong length");
     gemm::<true>(a, b, c, m, k, n);
 }
 
-/// Shared driver. `TRANS_A` selects whether element `(i, p)` of A lives at
-/// `a[i * k + p]` (false) or `a[p * m + i]` (true).
-///
-/// Loops over blocks of `KC` along the shared dimension so the `KC x n` panel of B
-/// being multiplied stays in cache while every row block uses it; within a block, the
-/// output rows are split across threads in groups of `MR`.
+/// `TRANS_A`: element `(i, p)` of A is at `a[p * m + i]` instead of `a[i * k + p]`.
 fn gemm<const TRANS_A: bool>(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize) {
     assert_eq!(b.len(), k * n, "matmul: b has wrong length");
     assert_eq!(c.len(), m * n, "matmul: c has wrong length");
@@ -105,7 +83,6 @@ fn gemm<const TRANS_A: bool>(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: u
     let shape = Shape { m, k, n };
     for k0 in (0..k).step_by(KC) {
         let kc = KC.min(k - k0);
-        // The first k-block overwrites c, later ones accumulate into it.
         let accumulate = k0 > 0;
         let block = |(blk, c_blk): (usize, &mut [f32])| {
             row_block::<TRANS_A>(a, b, c_blk, blk * MR, k0..k0 + kc, accumulate, shape)
@@ -125,7 +102,6 @@ struct Shape {
     n: usize,
 }
 
-/// Element `(i, p)` of A.
 #[inline(always)]
 fn a_at<const TRANS_A: bool>(a: &[f32], i: usize, p: usize, s: Shape) -> f32 {
     if TRANS_A {
@@ -135,7 +111,6 @@ fn a_at<const TRANS_A: bool>(a: &[f32], i: usize, p: usize, s: Shape) -> f32 {
     }
 }
 
-/// Computes up to `MR` output rows starting at row `i0`, over the k-range `ks`.
 fn row_block<const TRANS_A: bool>(
     a: &[f32],
     b: &[f32],
@@ -154,7 +129,7 @@ fn row_block<const TRANS_A: bool>(
         }
         j0 = n_main;
     }
-    // Ragged edge: leftover columns, or a final group of fewer than MR rows.
+    // Leftover columns, or a final group of fewer than MR rows.
     if j0 < s.n {
         for r in 0..rows {
             let c_row = &mut c[r * s.n + j0..(r + 1) * s.n];
@@ -168,7 +143,6 @@ fn row_block<const TRANS_A: bool>(
     }
 }
 
-/// The hot loop: an `MR x NR` output tile accumulated entirely in registers.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn micro_kernel<const TRANS_A: bool>(
@@ -188,8 +162,6 @@ fn micro_kernel<const TRANS_A: bool>(
             acc_row.copy_from_slice(&c[r * n + j..r * n + j + NR]);
         }
     }
-    // Row-major A: slice each of the MR rows once so the loop below indexes without
-    // re-checking bounds against the whole matrix.
     let a_rows: [&[f32]; MR] = if TRANS_A {
         [&[]; MR]
     } else {
@@ -213,7 +185,7 @@ fn micro_kernel<const TRANS_A: bool>(
     }
 }
 
-/// `out[n×m] = input[m×n]^T`, done in cache-sized blocks.
+/// `out[n×m] = input[m×n]^T`.
 pub fn transpose(input: &[f32], out: &mut [f32], m: usize, n: usize) {
     assert_eq!(input.len(), m * n);
     assert_eq!(out.len(), m * n);

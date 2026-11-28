@@ -1,24 +1,5 @@
-//! Reverse-mode automatic differentiation on top of [`tensor::Tensor`].
-//!
-//! # Design
-//!
-//! A [`Var`] is a cheap handle (`Rc<Node>`) to a node in a dynamically built
-//! computation graph. Each node owns its value, its (lazily allocated) gradient, the
-//! `Var`s it was computed from, and a closure that maps the node's output gradient
-//! to gradients for those inputs.
-//!
-//! * **Shared ownership (`Rc`)**: a value can feed many later ops (e.g. the residual
-//!   stream, or a weight used at every position), so several nodes hold the same
-//!   input. Cloning a `Var` just bumps a reference count.
-//! * **Interior mutability (`RefCell`)**: gradients are accumulated into nodes that are
-//!   shared and therefore only reachable through `&`. Parameter values are also
-//!   updated in place by the optimizer through `&Var`.
-//! * **No reference cycles**: edges only point from an output to its inputs, never
-//!   back, so the graph is a DAG of `Rc`s. Dropping the loss frees the whole graph
-//!   (except parameters, which the model still owns). A test checks this.
-//! * **Threads**: `Rc`/`RefCell` are deliberately single-threaded; the graph is built
-//!   and walked on one thread. All the heavy lifting happens inside `tensor` kernels
-//!   on plain slices, and those are parallelised with rayon.
+//! Reverse-mode autodiff. A [`Var`] is an `Rc` handle to a graph node; edges point only
+//! from outputs to inputs, so there are no reference cycles.
 
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::collections::HashSet;
@@ -27,7 +8,6 @@ use std::rc::Rc;
 
 use tensor::{nn as F, Tensor};
 
-/// Maps a node's output gradient to one optional gradient per input.
 type BackwardFn = Box<dyn Fn(&Tensor, &[Var]) -> Vec<Option<Tensor>>>;
 
 struct Node {
@@ -41,15 +21,16 @@ struct Node {
 
 /// A tensor that remembers how it was computed.
 #[derive(Clone)]
+#[must_use = "ops on a Var return a new Var rather than modifying their inputs"]
 pub struct Var(Rc<Node>);
 
 thread_local! {
     static GRAD_ENABLED: Cell<bool> = const { Cell::new(true) };
 }
 
-/// While alive, new ops do not record a graph (like `torch.no_grad()`). Restores the
-/// previous mode when dropped, so guards nest correctly.
+/// Disables graph recording until dropped (like `torch.no_grad()`).
 #[must_use = "gradient recording is re-enabled as soon as the guard is dropped"]
+#[derive(Debug)]
 pub struct NoGradGuard {
     prev: bool,
 }
@@ -69,8 +50,8 @@ pub fn is_grad_enabled() -> bool {
 }
 
 impl Var {
-    fn leaf(value: Tensor, requires_grad: bool, op: &'static str) -> Var {
-        Var(Rc::new(Node {
+    fn leaf(value: Tensor, requires_grad: bool, op: &'static str) -> Self {
+        Self(Rc::new(Node {
             value: RefCell::new(value),
             grad: RefCell::new(None),
             requires_grad,
@@ -80,28 +61,26 @@ impl Var {
         }))
     }
 
-    /// A trainable leaf: gradients flow into it and accumulate in [`Var::grad`].
-    pub fn param(value: Tensor) -> Var {
-        Var::leaf(value, true, "param")
+    /// A trainable leaf.
+    pub fn param(value: Tensor) -> Self {
+        Self::leaf(value, true, "param")
     }
 
-    /// A leaf that never receives gradients (inputs, targets, ...).
-    pub fn constant(value: Tensor) -> Var {
-        Var::leaf(value, false, "const")
+    pub fn constant(value: Tensor) -> Self {
+        Self::leaf(value, false, "const")
     }
 
-    /// Records the result of an op. If gradients are disabled, or no input needs
-    /// them, the result is a plain constant and the inputs are not kept alive.
+    /// Records an op's result; it's a plain constant if no input needs gradients.
     fn from_op(
         op: &'static str,
         value: Tensor,
-        parents: Vec<Var>,
-        backward: impl Fn(&Tensor, &[Var]) -> Vec<Option<Tensor>> + 'static,
-    ) -> Var {
-        if !is_grad_enabled() || !parents.iter().any(Var::requires_grad) {
-            return Var::leaf(value, false, op);
+        parents: Vec<Self>,
+        backward: impl Fn(&Tensor, &[Self]) -> Vec<Option<Tensor>> + 'static,
+    ) -> Self {
+        if !is_grad_enabled() || !parents.iter().any(Self::requires_grad) {
+            return Self::leaf(value, false, op);
         }
-        Var(Rc::new(Node {
+        Self(Rc::new(Node {
             value: RefCell::new(value),
             grad: RefCell::new(None),
             requires_grad: true,
@@ -115,8 +94,7 @@ impl Var {
         self.0.value.borrow()
     }
 
-    /// Mutable access to the value, e.g. for optimizer updates. Do not mutate a value
-    /// between building a graph and calling `backward` on it.
+    /// For optimizer updates. Don't mutate between building a graph and `backward`.
     pub fn value_mut(&self) -> RefMut<'_, Tensor> {
         self.0.value.borrow_mut()
     }
@@ -145,12 +123,10 @@ impl Var {
         self.value().item()
     }
 
-    /// Name of the op that produced this value.
     pub fn op(&self) -> &'static str {
         self.0.op
     }
 
-    /// Number of live handles to this node (used to check the graph is freed).
     pub fn strong_count(&self) -> usize {
         Rc::strong_count(&self.0)
     }
@@ -167,10 +143,8 @@ impl Var {
         }
     }
 
-    /// Every node that requires grad and that this one depends on, in topological
-    /// order (inputs before outputs). Iterative DFS so deep graphs can't overflow
-    /// the stack.
-    fn topo_order(&self) -> Vec<Var> {
+    /// Nodes requiring grad, inputs before outputs (iterative DFS).
+    fn topo_order(&self) -> Vec<Self> {
         let mut order = Vec::new();
         let mut visited = HashSet::new();
         let mut stack = vec![(self.clone(), false)];
@@ -192,14 +166,11 @@ impl Var {
         order
     }
 
-    /// Number of nodes in the graph behind this value.
     pub fn graph_len(&self) -> usize {
         self.topo_order().len()
     }
 
-    /// Backpropagates from this scalar, accumulating `d self / d leaf` into every
-    /// leaf's `grad`. Gradients of intermediate nodes are freed as soon as they have
-    /// been propagated.
+    /// Accumulates `d self / d leaf` into every leaf's `grad`. `self` must be a scalar.
     pub fn backward(&self) {
         assert_eq!(self.value().numel(), 1, "backward() needs a scalar, got shape {:?}", self.shape());
         assert!(self.requires_grad(), "backward() on a value that does not require grad");
@@ -235,68 +206,61 @@ impl fmt::Debug for Var {
     }
 }
 
-/// `Some(f())` if the i-th input wants a gradient, else `None` (skips the work).
 fn grad_if(parents: &[Var], i: usize, f: impl FnOnce() -> Tensor) -> Option<Tensor> {
     parents[i].requires_grad().then(f)
 }
 
-// ------------------------------------------------------------------- ops
-
 impl Var {
-    pub fn add(&self, other: &Var) -> Var {
+    pub fn add(&self, other: &Self) -> Self {
         let value = &*self.value() + &*other.value();
-        Var::from_op("add", value, vec![self.clone(), other.clone()], |g, p| {
+        Self::from_op("add", value, vec![self.clone(), other.clone()], |g, p| {
             vec![grad_if(p, 0, || g.clone()), grad_if(p, 1, || g.clone())]
         })
     }
 
-    pub fn sub(&self, other: &Var) -> Var {
+    pub fn sub(&self, other: &Self) -> Self {
         let value = &*self.value() - &*other.value();
-        Var::from_op("sub", value, vec![self.clone(), other.clone()], |g, p| {
+        Self::from_op("sub", value, vec![self.clone(), other.clone()], |g, p| {
             vec![grad_if(p, 0, || g.clone()), grad_if(p, 1, || -g)]
         })
     }
 
-    /// Elementwise product.
-    pub fn mul(&self, other: &Var) -> Var {
+    pub fn mul(&self, other: &Self) -> Self {
         let value = &*self.value() * &*other.value();
-        Var::from_op("mul", value, vec![self.clone(), other.clone()], |g, p| {
+        Self::from_op("mul", value, vec![self.clone(), other.clone()], |g, p| {
             vec![grad_if(p, 0, || g * &*p[1].value()), grad_if(p, 1, || g * &*p[0].value())]
         })
     }
 
-    pub fn scale(&self, s: f32) -> Var {
+    pub fn scale(&self, s: f32) -> Self {
         let value = &*self.value() * s;
-        Var::from_op("scale", value, vec![self.clone()], move |g, _| vec![Some(g * s)])
+        Self::from_op("scale", value, vec![self.clone()], move |g, _| vec![Some(g * s)])
     }
 
-    /// Sum of all elements -> scalar.
-    pub fn sum(&self) -> Var {
+    pub fn sum(&self) -> Self {
         let value = Tensor::scalar(self.value().sum());
-        Var::from_op("sum", value, vec![self.clone()], |g, p| vec![Some(Tensor::full(p[0].value().shape(), g.item()))])
+        Self::from_op("sum", value, vec![self.clone()], |g, p| vec![Some(Tensor::full(p[0].value().shape(), g.item()))])
     }
 
-    /// Mean of all elements -> scalar.
-    pub fn mean(&self) -> Var {
+    pub fn mean(&self) -> Self {
         let n = self.value().numel() as f32;
         self.sum().scale(1.0 / n)
     }
 
-    pub fn reshape(&self, shape: &[usize]) -> Var {
+    pub fn reshape(&self, shape: &[usize]) -> Self {
         let value = self.value().clone().reshape(shape);
-        Var::from_op("reshape", value, vec![self.clone()], |g, p| vec![Some(g.clone().reshape(p[0].value().shape()))])
+        Self::from_op("reshape", value, vec![self.clone()], |g, p| vec![Some(g.clone().reshape(p[0].value().shape()))])
     }
 
-    /// Affine map `self @ weight + bias` with `self: [..., in]`, `weight: [in, out]`,
-    /// `bias: [out]`. (GPT-2's `Conv1D` stores weights as `[in, out]`, so we do too.)
-    pub fn linear(&self, weight: &Var, bias: Option<&Var>) -> Var {
+    /// `self [..., in] @ weight [in, out] + bias [out]`.
+    pub fn linear(&self, weight: &Self, bias: Option<&Self>) -> Self {
         let mut value = self.value().matmul(&weight.value());
         let mut parents = vec![self.clone(), weight.clone()];
         if let Some(b) = bias {
             value = value.add_row(&b.value());
             parents.push(b.clone());
         }
-        Var::from_op("linear", value, parents, |g, p| {
+        Self::from_op("linear", value, parents, |g, p| {
             let mut grads = vec![
                 grad_if(p, 0, || g.matmul_nt(&p[1].value())), // dx = g @ W^T
                 grad_if(p, 1, || p[0].value().matmul_tn(g)),  // dW = x^T @ g
@@ -308,11 +272,10 @@ impl Var {
         })
     }
 
-    /// `self @ other^T` with `self: [..., k]`, `other: [n, k]`. Used for the LM head,
-    /// whose weight is tied to the `[vocab, C]` token embedding.
-    pub fn matmul_nt(&self, other: &Var) -> Var {
+    /// `self [..., k] @ other [n, k]^T`.
+    pub fn matmul_nt(&self, other: &Self) -> Self {
         let value = self.value().matmul_nt(&other.value());
-        Var::from_op("matmul_nt", value, vec![self.clone(), other.clone()], |g, p| {
+        Self::from_op("matmul_nt", value, vec![self.clone(), other.clone()], |g, p| {
             vec![
                 grad_if(p, 0, || g.matmul(&p[1].value())),    // dx = g @ W
                 grad_if(p, 1, || g.matmul_tn(&p[0].value())), // dW = g^T @ x
@@ -320,55 +283,53 @@ impl Var {
         })
     }
 
-    pub fn layer_norm(&self, weight: &Var, bias: &Var, eps: f32) -> Var {
+    pub fn layer_norm(&self, weight: &Self, bias: &Self, eps: f32) -> Self {
         let (value, cache) = F::layer_norm(&self.value(), &weight.value(), &bias.value(), eps);
-        Var::from_op("layer_norm", value, vec![self.clone(), weight.clone(), bias.clone()], move |g, p| {
+        Self::from_op("layer_norm", value, vec![self.clone(), weight.clone(), bias.clone()], move |g, p| {
             let (dx, dw, db) = F::layer_norm_backward(g, &p[0].value(), &p[1].value(), &cache);
             vec![Some(dx), Some(dw), Some(db)]
         })
     }
 
-    pub fn gelu(&self) -> Var {
+    pub fn gelu(&self) -> Self {
         let value = F::gelu(&self.value());
-        Var::from_op("gelu", value, vec![self.clone()], |g, p| vec![Some(F::gelu_backward(g, &p[0].value()))])
+        Self::from_op("gelu", value, vec![self.clone()], |g, p| vec![Some(F::gelu_backward(g, &p[0].value()))])
     }
 
-    /// Causal multi-head self-attention on a fused `[B, T, 3C]` QKV tensor -> `[B, T, C]`.
-    pub fn causal_attention(&self, n_head: usize) -> Var {
+    /// `[B, T, 3C]` fused QKV -> `[B, T, C]`.
+    pub fn causal_attention(&self, n_head: usize) -> Self {
         let (value, att) = F::causal_attention(&self.value(), n_head);
-        Var::from_op("attention", value, vec![self.clone()], move |g, p| {
+        Self::from_op("attention", value, vec![self.clone()], move |g, p| {
             vec![Some(F::causal_attention_backward(g, &p[0].value(), &att, n_head))]
         })
     }
 
-    /// Looks up rows of a `[vocab, C]` table; the result is shaped `[shape..., C]`.
-    pub fn embedding(table: &Var, ids: &[usize], shape: &[usize]) -> Var {
+    /// Rows of `table [vocab, C]` -> `[shape..., C]`.
+    pub fn embedding(table: &Self, ids: &[usize], shape: &[usize]) -> Self {
         assert_eq!(ids.len(), shape.iter().product::<usize>(), "embedding: ids don't match shape {shape:?}");
         let rows = F::embedding(&table.value(), ids);
         let c = rows.last_dim();
         let mut out_shape = shape.to_vec();
         out_shape.push(c);
         let ids = ids.to_vec();
-        Var::from_op("embedding", rows.reshape(&out_shape), vec![table.clone()], move |g, p| {
+        Self::from_op("embedding", rows.reshape(&out_shape), vec![table.clone()], move |g, p| {
             let vocab = p[0].value().shape()[0];
             vec![Some(F::embedding_backward(g, &ids, vocab))]
         })
     }
 
-    /// Mean cross-entropy of `self` (logits `[..., V]`) against one target per row.
-    pub fn cross_entropy(&self, targets: &[usize]) -> Var {
+    /// Mean cross-entropy of logits `[..., V]`, one target per row.
+    pub fn cross_entropy(&self, targets: &[usize]) -> Self {
         let (loss, probs) = F::cross_entropy(&self.value(), targets);
         let targets = targets.to_vec();
-        Var::from_op("cross_entropy", Tensor::scalar(loss), vec![self.clone()], move |g, _| {
+        Self::from_op("cross_entropy", Tensor::scalar(loss), vec![self.clone()], move |g, _| {
             vec![Some(F::cross_entropy_backward(&probs, &targets, g.item()))]
         })
     }
 }
 
-// ------------------------------------------------- operator overloading
-
-/// Generates `a op b` for every owned/borrowed combination of `Var`s, delegating to
-/// the named method.
+/// `a op b` for every owned/borrowed combination. Calls are fully qualified because
+/// `self.add(..)` would resolve to `Add::add` itself and recurse forever.
 macro_rules! impl_var_op {
     ($Op:ident, $op:ident, $method:ident) => {
         impl std::ops::$Op<&Var> for &Var {
@@ -410,8 +371,8 @@ impl std::ops::Mul<f32> for &Var {
 }
 
 impl std::ops::Mul<f32> for Var {
-    type Output = Var;
-    fn mul(self, rhs: f32) -> Var {
+    type Output = Self;
+    fn mul(self, rhs: f32) -> Self {
         self.scale(rhs)
     }
 }
@@ -432,8 +393,7 @@ mod tests {
         Tensor::randn(shape, 1.0, &mut StdRng::seed_from_u64(seed))
     }
 
-    /// Finite-difference check of d(loss)/d(param) for every element of every param.
-    /// `loss` rebuilds the graph from scratch on each call.
+    /// Finite-difference check of every element of every param.
     fn grad_check(params: &[Var], loss: impl Fn() -> Var) {
         for p in params {
             p.zero_grad();
@@ -467,7 +427,7 @@ mod tests {
 
     #[test]
     fn simple_chain_rule() {
-        // f(a, b) = sum((a * b) + a)  => df/da = b + 1, df/db = a
+        // df/da = b + 1, df/db = a
         let a = Var::param(Tensor::new(vec![1.0, 2.0, 3.0], &[3]));
         let b = Var::param(Tensor::new(vec![4.0, 5.0, 6.0], &[3]));
         let f = (&(&a * &b) + &a).sum();
@@ -479,12 +439,11 @@ mod tests {
 
     #[test]
     fn gradients_accumulate_through_shared_nodes() {
-        // x used three times: f = sum(x*x + x) => df/dx = 2x + 1
+        // df/dx = 2x + 1
         let x = Var::param(Tensor::new(vec![3.0, -1.0], &[2]));
         let f = (&x * &x + &x).sum();
         f.backward();
         assert_eq!(x.grad().as_ref().unwrap().data(), &[7.0, -1.0]);
-        // A second backward without zero_grad accumulates, like PyTorch.
         (&x * 2.0).sum().backward();
         assert_eq!(x.grad().as_ref().unwrap().data(), &[9.0, 1.0]);
     }

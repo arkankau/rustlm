@@ -1,12 +1,5 @@
-//! Operator overloading for [`Tensor`].
-//!
-//! Every binary op needs impls for each owned/borrowed combination plus the
-//! scalar and compound-assignment forms. That is ~8 near-identical impls per
-//! operator, so a declarative macro generates them all.
-//!
-//! Tensor-tensor ops require identical shapes (no implicit broadcasting; use
-//! [`Tensor::add_row`] for bias adds). Ops that consume an owned tensor reuse its
-//! buffer instead of allocating.
+//! Operator overloading for [`Tensor`]. Shapes must match exactly (no broadcasting), and
+//! ops that consume an owned tensor reuse its buffer.
 
 use std::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 
@@ -14,14 +7,12 @@ use crate::Tensor;
 
 macro_rules! impl_binary_op {
     ($Op:ident, $op:ident, $OpAssign:ident, $op_assign:ident, $sym:tt) => {
-        // &Tensor op &Tensor -> new tensor
         impl $Op<&Tensor> for &Tensor {
             type Output = Tensor;
             fn $op(self, rhs: &Tensor) -> Tensor {
                 self.zip_map(rhs, |a, b| a $sym b)
             }
         }
-        // Tensor op &Tensor -> reuses lhs buffer
         impl $Op<&Tensor> for Tensor {
             type Output = Tensor;
             fn $op(mut self, rhs: &Tensor) -> Tensor {
@@ -41,7 +32,6 @@ macro_rules! impl_binary_op {
                 self $sym &rhs
             }
         }
-        // Scalar on the right.
         impl $Op<f32> for &Tensor {
             type Output = Tensor;
             fn $op(self, rhs: f32) -> Tensor {
@@ -55,7 +45,6 @@ macro_rules! impl_binary_op {
                 self
             }
         }
-        // Compound assignment.
         impl $OpAssign<&Tensor> for Tensor {
             fn $op_assign(&mut self, rhs: &Tensor) {
                 self.zip_map_inplace(rhs, |a, b| a $sym b);
@@ -79,7 +68,7 @@ impl_binary_op!(Sub, sub, SubAssign, sub_assign, -);
 impl_binary_op!(Mul, mul, MulAssign, mul_assign, *);
 impl_binary_op!(Div, div, DivAssign, div_assign, /);
 
-/// Scalar on the left (`2.0 * &t`). Only the commutative ops make sense here.
+/// Scalar on the left (`2.0 * &t`), for the commutative ops.
 macro_rules! impl_scalar_lhs {
     ($Op:ident, $op:ident) => {
         impl $Op<&Tensor> for f32 {
@@ -108,8 +97,8 @@ impl Neg for &Tensor {
 }
 
 impl Neg for Tensor {
-    type Output = Tensor;
-    fn neg(mut self) -> Tensor {
+    type Output = Self;
+    fn neg(mut self) -> Self {
         self.map_inplace(|a| -a);
         self
     }

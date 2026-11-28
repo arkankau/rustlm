@@ -1,8 +1,4 @@
-//! Breaks one training step into forward / backward / clip / optimizer time.
-//!
-//! ```text
-//! cargo run --release -p train --example profile_step
-//! ```
+//! Times the phases of one training step: `cargo run --release -p train --example profile_step`.
 
 use std::time::Instant;
 
@@ -10,7 +6,6 @@ use rand::{rngs::StdRng, Rng, SeedableRng};
 use train::optim::{clip_grad_norm, AdamW};
 use train::{Gpt, GptConfig};
 
-// Same allocator as the `train` binary, so timings match.
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 

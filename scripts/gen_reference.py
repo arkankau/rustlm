@@ -1,12 +1,6 @@
-"""Generates crates/train/tests/fixtures/gpt_reference.safetensors.
+"""Writes the PyTorch reference fixture for crates/train/tests/pytorch_reference.rs.
 
-Runs a tiny GPT in PyTorch and records the weights, a batch, the logits, the loss, the
-gradient of every parameter, and the loss over a few AdamW steps (with gradient
-clipping). The Rust test `crates/train/tests/pytorch_reference.rs` replays the same
-computation and checks it matches.
-
-    pip install torch safetensors
-    python scripts/gen_reference.py
+    pip install torch safetensors && python scripts/gen_reference.py
 """
 
 import json

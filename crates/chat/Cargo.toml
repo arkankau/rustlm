@@ -1,0 +1,11 @@
+[package]
+name = "chat"
+description = "Chat window for a model trained with `train`"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+train.workspace = true
+rand.workspace = true
+clap.workspace = true
+eframe.workspace = true

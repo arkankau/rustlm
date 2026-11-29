@@ -8,6 +8,7 @@ fn test_tokenizer() {
     let ids = tok.encode("hold").unwrap();
     assert_eq!(tok.decode(&ids), "hold");
     assert_eq!(tok.encode("hz"), Err(UnknownChar('z')));
+    assert_eq!(tok.decode(&tok.encode_lossy("hz!o")), "ho");
 
     let json = serde_json::to_string(&tok).unwrap();
     assert!(json.contains(r#""type":"char""#));

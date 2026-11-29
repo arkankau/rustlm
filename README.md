@@ -31,6 +31,10 @@ crates/train/     autograd engine, GPT model, optimizer, training loop
   src/bin/sample.rs   `sample` binary (text generation from a checkpoint)
   tests/              one test file per module, plus pytorch_reference.rs
                       (end-to-end check against PyTorch)
+crates/chat/      chat window for the demo (egui)
+  src/lib.rs          Chat session: turns messages into a play script, streams the reply
+  src/main.rs         `chat` binary: the window, plus a worker thread that owns the model
+  tests/reply.rs      reply stopping, unknown characters, cut-off replies
 scripts/          dataset download, PyTorch/HF verification, loss plots
 ```
 
@@ -63,6 +67,21 @@ A run writes into its `--out` directory:
 `python scripts/plot_loss.py checkpoints/shakespeare` turns the logs into `loss_curve.png`.
 
 The checkpoint is saved whenever validation loss improves.
+
+### Chat
+
+```sh
+cargo run --release -p chat                  # opens a window on checkpoints/shakespeare
+cargo run --release -p chat -- --name ROMEO  # speak as a character
+```
+
+The model only knows play scripts, so each message becomes a speech in one. You speak
+as `--name` (default `YOU`), then the model picks a character, writes their speech, and
+stops at the blank line that ends it. The reply appears character by character.
+
+The model is built from `Rc` nodes, so it isn't `Send`. A worker thread loads its own copy
+and keeps it, and the window only exchanges text with it over two `mpsc` channels. When
+the window closes, the channels disconnect and the worker exits.
 
 ### Results (default settings)
 

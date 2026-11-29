@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/tensor", "crates/train"]
+members = ["crates/tensor", "crates/train", "crates/chat"]
 
 [workspace.package]
 version = "0.1.0"
@@ -8,12 +8,21 @@ edition = "2021"
 
 [workspace.dependencies]
 tensor = { path = "crates/tensor" }
+train = { path = "crates/train" }
 rayon = "1.10"
 rand = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 clap = { version = "4", features = ["derive"] }
 mimalloc = { version = "0.1", default-features = false }
+# opengl renderer, the default wgpu one is a much bigger build
+eframe = { version = "0.37", default-features = false, features = [
+    "default_fonts",
+    "glow",
+    "clipboard",
+    "x11",
+    "wayland",
+] }
 
 [profile.release]
 codegen-units = 1

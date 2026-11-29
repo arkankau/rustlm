@@ -85,6 +85,22 @@ impl Gpt {
 
     /// ids [batch, seq] -> logits [batch, seq, vocab]
     pub fn forward(&self, ids: &[usize], batch: usize, seq: usize) -> Var {
+        self.hidden(ids, batch, seq).matmul_nt(&self.wte.weight)
+    }
+
+    /// logits [vocab] for the token after `ids`, the lm head only runs on the last position
+    pub fn next_logits(&self, ids: &[usize]) -> Tensor {
+        assert!(!ids.is_empty(), "next_logits needs at least one token");
+        let _guard = no_grad();
+        let h = self.hidden(ids, 1, ids.len());
+        let c = self.config.n_embd;
+        let last = Tensor::new(h.value().data()[(ids.len() - 1) * c..].to_vec(), &[1, c]);
+        last.matmul_nt(&self.wte.weight.value())
+            .reshape(&[self.config.vocab_size])
+    }
+
+    // ids [batch, seq] -> [batch, seq, C] after ln_f
+    fn hidden(&self, ids: &[usize], batch: usize, seq: usize) -> Var {
         assert!(
             seq <= self.config.n_positions,
             "sequence length {seq} exceeds context size {}",
@@ -92,7 +108,7 @@ impl Gpt {
         );
         let positions: Vec<usize> = (0..batch).flat_map(|_| 0..seq).collect();
         let x = self.wte.forward(ids, &[batch, seq]) + self.wpe.forward(&positions, &[batch, seq]);
-        self.layers.forward(&x).matmul_nt(&self.wte.weight)
+        self.layers.forward(&x)
     }
 
     pub fn loss(&self, ids: &[usize], targets: &[usize], batch: usize, seq: usize) -> Var {
@@ -151,15 +167,11 @@ impl Gpt {
         top_k: Option<usize>,
         rng: &mut impl Rng,
     ) -> Vec<usize> {
-        let _guard = no_grad();
         let mut tokens = prompt.to_vec();
         for _ in 0..max_new {
             let start = tokens.len().saturating_sub(self.config.n_positions);
-            let context = &tokens[start..];
-            let logits = self.forward(context, 1, context.len());
-            let logits = logits.value();
-            let last = &logits.data()[(context.len() - 1) * self.config.vocab_size..];
-            tokens.push(sample_logits(last, temperature, top_k, rng));
+            let logits = self.next_logits(&tokens[start..]);
+            tokens.push(sample_logits(logits.data(), temperature, top_k, rng));
         }
         tokens
     }

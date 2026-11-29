@@ -7,6 +7,9 @@ const NR: usize = 16;
 // k block size so a KC x n panel of b stays in cache
 const KC: usize = 256;
 const PAR_THRESHOLD: usize = 1 << 15;
+// matmul_nt with at most this many rows in a skips the transpose
+const NT_DOT_ROWS: usize = 16;
+const DOTS_PER_TASK: usize = 256;
 
 /// a * b + c, fused only if the cpu has fma (otherwise mul_add is a slow libm call)
 #[inline(always)]
@@ -57,9 +60,25 @@ pub fn matmul(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize)
     gemm::<false>(a, b, c, m, k, n);
 }
 
-/// c[m, n] = a[m, k] @ b[n, k]^T, transposes b first since it's usually a small weight
+/// c[m, n] = a[m, k] @ b[n, k]^T
 pub fn matmul_nt(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize) {
+    assert_eq!(a.len(), m * k, "matmul_nt: a has wrong length");
     assert_eq!(b.len(), n * k, "matmul_nt: b has wrong length");
+    assert_eq!(c.len(), m * n, "matmul_nt: c has wrong length");
+    // with few rows (like one token at a time) a dot with each row of b is cheaper
+    // than transposing all of b
+    if m <= NT_DOT_ROWS {
+        c.par_chunks_mut(DOTS_PER_TASK)
+            .enumerate()
+            .for_each(|(task, out)| {
+                for (x, o) in out.iter_mut().enumerate() {
+                    let idx = task * DOTS_PER_TASK + x;
+                    let (i, j) = (idx / n, idx % n);
+                    *o = dot(&a[i * k..(i + 1) * k], &b[j * k..(j + 1) * k]);
+                }
+            });
+        return;
+    }
     let mut bt = vec![0.0; k * n];
     transpose(b, &mut bt, n, k);
     matmul(a, &bt, c, m, k, n);

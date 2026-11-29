@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use rand::{rngs::StdRng, Rng, SeedableRng};
+use tensor::Tensor;
 use train::{model::sample_logits, Gpt, GptConfig};
 
 fn tiny_config() -> GptConfig {
@@ -75,6 +76,17 @@ fn test_causal() {
     // later tokens can't change earlier logits
     assert_eq!(&a.data()[..3 * v], &b.data()[..3 * v]);
     assert_ne!(&a.data()[3 * v..], &b.data()[3 * v..]);
+}
+
+#[test]
+fn test_next_logits() {
+    let model = Gpt::new(tiny_config(), &mut StdRng::seed_from_u64(5));
+    let ids = [1, 2, 3, 4, 5];
+    let all = model.forward(&ids, 1, 5).value().clone();
+    let next = model.next_logits(&ids);
+    // same as the last row of the full forward
+    let last = Tensor::new(all.data()[4 * 11..].to_vec(), &[11]);
+    assert!(next.allclose(&last, 1e-5, 1e-6));
 }
 
 #[test]

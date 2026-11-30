@@ -9,6 +9,7 @@ edition = "2021"
 [workspace.dependencies]
 tensor = { path = "crates/tensor" }
 train = { path = "crates/train" }
+infer = { path = "crates/infer" }
 rayon = "1.10"
 rand = "0.8"
 serde = { version = "1", features = ["derive"] }

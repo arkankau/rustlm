@@ -60,6 +60,12 @@ impl<'a, R: Rng> Generator<'a, R> {
         &self.tokens
     }
 
+    /// adds tokens the model didn't pick (the user's turn in a chat, say). the next
+    /// `next()` runs them through the model before sampling
+    pub fn push(&mut self, tokens: &[usize]) {
+        self.tokens.extend_from_slice(tokens);
+    }
+
     /// positions currently in the kv cache
     pub fn context_len(&self) -> usize {
         self.cache.len()

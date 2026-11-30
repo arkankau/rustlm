@@ -70,13 +70,6 @@ impl CharTokenizer {
             .collect()
     }
 
-    /// skips chars that aren't in the vocab
-    pub fn encode_lossy(&self, text: &str) -> Vec<usize> {
-        text.chars()
-            .filter_map(|c| self.index.get(&c).copied())
-            .collect()
-    }
-
     pub fn decode(&self, ids: &[usize]) -> String {
         ids.iter().map(|&i| self.vocab[i]).collect()
     }

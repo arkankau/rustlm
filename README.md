@@ -83,21 +83,6 @@ A run writes into its `--out` directory:
 
 The checkpoint is saved whenever validation loss improves.
 
-### Chat
-
-```sh
-cargo run --release -p chat                  # opens a window on checkpoints/shakespeare
-cargo run --release -p chat -- --name ROMEO  # speak as a character
-```
-
-The model only knows play scripts, so each message becomes a speech in one. You speak
-as `--name` (default `YOU`), then the model picks a character, writes their speech, and
-stops at the blank line that ends it. The reply appears character by character.
-
-The model is built from `Rc` nodes, so it isn't `Send`. A worker thread loads its own copy
-and keeps it, and the window only exchanges text with it over two `mpsc` channels. When
-the window closes, the channels disconnect and the worker exits.
-
 ### Results (default settings)
 
 4 layers, 4 heads, 128-dim embeddings, 128-character context: 0.82M parameters.
@@ -194,6 +179,25 @@ That's about 160 tokens/s from `infer generate` (the 0.8M-parameter Shakespeare 
 runs at about 3,400). Without the cache, the cost per token
 grows with the context; with it, the cost stays roughly flat.
 
+## Chat
+
+```sh
+cargo run --release -p chat                         # opens a window on checkpoints/shakespeare
+cargo run --release -p chat -- --name ROMEO         # speak as a character
+cargo run --release -p chat -- --model models/gpt2  # chat with GPT-2 instead
+```
+
+The models only continue text, so each message becomes a speech in a play script. You
+speak as `--name` (default `YOU`), then the model picks a character, writes their speech,
+and stops at the blank line that ends it (or at GPT-2's end-of-text token). The reply
+streams in as it's generated.
+
+Chat runs on `infer`. The whole conversation is one growing prompt in a `Generator`, so
+with the KV cache each message only runs its own new tokens through the model until the
+context fills up. `Chat` borrows the model, so a worker thread loads and owns both, and
+the window only exchanges text with it over two `mpsc` channels. When the window closes,
+the channels disconnect and the worker exits.
+
 ## Tests
 
 ```sh
@@ -230,6 +234,10 @@ folder under the same name (`crates/tensor/tests/nn.rs` tests `crates/tensor/src
   parameter, and the loss over 5 AdamW steps with clipping. Current agreement:
   logits within 1.2e-6, gradients within 8e-8. The fixture is checked in;
   regenerate it with `python scripts/gen_reference.py` (needs `torch`, `safetensors`).
+* **chat**: an untrained `train` checkpoint loaded through `infer`. Replies must stop at
+  a blank line or the length cap, including past the end of the context. Characters the
+  vocabulary doesn't have are dropped, and a reply cut off early doesn't break the next
+  turn.
 * **Hugging Face compatibility**: `python scripts/check_hf_compat.py checkpoints/shakespeare`
   loads a Rust-trained checkpoint into `transformers.GPT2LMHeadModel`, checks the logits
   match the reference implementation, and samples text with HF.
@@ -359,8 +367,9 @@ never take these paths):
   task then reads short strided pieces of every row, and decoding was half as fast
   (11.7 → 5.8 ms per token).
 * `matmul_nt` transposed its right-hand matrix on every call. For the LM head that's
-  GPT-2's 154 MB embedding table, once per token. With one row it now takes a dot product
-  with each embedding row directly: 19.4 ms → 0.7 ms, reading at about 210 GB/s.
+  GPT-2's 154 MB embedding table, once per token. With up to 16 rows it now takes a dot
+  product with each embedding row directly (past that, one transpose is cheaper): 19.4 ms
+  → 0.7 ms for one row, reading at about 210 GB/s.
 
 What's left of the 5.8 ms is mostly fixed overhead: GPT-2 small's per-layer matrices are
 2–9 MB, which take only tens of microseconds to read, so starting rayon tasks for each of

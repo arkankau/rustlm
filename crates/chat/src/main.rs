@@ -7,14 +7,17 @@ use std::{
 use chat::Chat;
 use clap::Parser;
 use eframe::egui;
-use train::checkpoint;
+use infer::{checkpoint, Sampler};
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[derive(Parser)]
-#[command(about = "chat with a model trained with `train`")]
+#[command(about = "chat with a `train` checkpoint or gpt-2")]
 struct Args {
-    /// checkpoint folder written by `train`
+    /// model folder: a checkpoint from `train`, or models/gpt2
     #[arg(long, default_value = "checkpoints/shakespeare")]
-    checkpoint: PathBuf,
+    model: PathBuf,
     /// the character you speak as
     #[arg(long, default_value = "YOU")]
     name: String,
@@ -24,8 +27,9 @@ struct Args {
 }
 
 enum Event {
-    Char(char),
-    Done,
+    Text(String),
+    /// the model is loaded, or done replying
+    Ready,
     Failed(String),
 }
 
@@ -60,7 +64,8 @@ fn main() -> eframe::Result {
                 name,
                 turns: Vec::new(),
                 input: String::new(),
-                busy: false,
+                // until the model has loaded
+                busy: true,
                 error: None,
                 to_model,
                 from_model,
@@ -69,8 +74,8 @@ fn main() -> eframe::Result {
     )
 }
 
-// Gpt is made of Rc nodes so it isn't Send. the worker loads and keeps the model,
-// and only text goes over the channels
+// gpt-2 takes a few seconds to load, so the worker loads it and the window opens right
+// away. the worker owns the model and the chat, only text goes over the channels
 fn spawn_model(args: Args, ctx: egui::Context) -> (Sender<String>, Receiver<Event>) {
     let (to_model, lines) = mpsc::channel::<String>();
     let (events, from_model) = mpsc::channel();
@@ -81,26 +86,34 @@ fn spawn_model(args: Args, ctx: egui::Context) -> (Sender<String>, Receiver<Even
             ctx.request_repaint();
             ok
         };
-        let loaded = checkpoint::load(&args.checkpoint)
-            .map_err(|e| format!("loading {}: {e}", args.checkpoint.display()))
-            .and_then(|(model, tokenizer)| {
-                Chat::new(model, tokenizer, args.name, rand::random()).map_err(|e| e.to_string())
-            });
-        let mut chat = match loaded {
-            Ok(chat) => chat,
+        let (model, tokenizer) = match checkpoint::load(&args.model) {
+            Ok(loaded) => loaded,
             Err(e) => {
-                send(Event::Failed(e));
+                send(Event::Failed(e.to_string()));
                 return;
             }
         };
-        chat.temperature = args.temperature;
+        let sampler = Sampler {
+            temperature: args.temperature,
+            ..Sampler::default()
+        };
+        let mut chat = match Chat::new(&model, tokenizer, args.name, sampler, rand::random()) {
+            Ok(chat) => chat,
+            Err(e) => {
+                send(Event::Failed(e.to_string()));
+                return;
+            }
+        };
+        if !send(Event::Ready) {
+            return;
+        }
         for line in lines {
-            for c in chat.reply(&line) {
-                if !send(Event::Char(c)) {
+            for text in chat.reply(&line) {
+                if !send(Event::Text(text)) {
                     return;
                 }
             }
-            if !send(Event::Done) {
+            if !send(Event::Ready) {
                 return;
             }
         }
@@ -135,13 +148,16 @@ impl eframe::App for App {
     fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
         while let Ok(event) = self.from_model.try_recv() {
             match event {
-                Event::Char(c) => {
+                Event::Text(text) => {
                     if let Some(turn) = self.turns.last_mut() {
-                        turn.text.push(c);
+                        turn.text.push_str(&text);
                     }
                 }
-                Event::Done => self.busy = false,
-                Event::Failed(e) => self.error = Some(e),
+                Event::Ready => self.busy = false,
+                Event::Failed(e) => {
+                    self.busy = false;
+                    self.error = Some(e);
+                }
             }
         }
     }

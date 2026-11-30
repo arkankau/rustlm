@@ -39,6 +39,24 @@ fn test_greedy_matches_training_generate() {
 }
 
 #[test]
+fn test_push_mid_generation() {
+    let (dir, _, _) = saved_checkpoint(14);
+    let (model, _) = checkpoint::load(dir.path()).unwrap();
+    let mut gen = Generator::new(&model, &[1, 2], Sampler::greedy(), rng(0));
+    gen.by_ref().take(3).for_each(drop);
+    // like a chat: someone else's tokens go in between the model's
+    gen.push(&[5, 6, 7]);
+    gen.by_ref().take(4).for_each(drop);
+
+    // same as a fresh generator with everything before the last 4 as its prompt
+    let prompt = &gen.tokens()[..gen.tokens().len() - 4];
+    let want: Vec<usize> = Generator::new(&model, prompt, Sampler::greedy(), rng(0))
+        .take(4)
+        .collect();
+    assert_eq!(gen.tokens()[prompt.len()..], want);
+}
+
+#[test]
 fn test_runs_past_the_context_length() {
     let (dir, _, _) = saved_checkpoint(12);
     let (model, _) = checkpoint::load(dir.path()).unwrap();

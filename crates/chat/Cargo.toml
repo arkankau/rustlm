@@ -1,11 +1,16 @@
 [package]
 name = "chat"
-description = "Chat window for a model trained with `train`"
+description = "Chat window for a `train` checkpoint or GPT-2, running on `infer`"
 version.workspace = true
 edition.workspace = true
 
 [dependencies]
-train.workspace = true
+infer.workspace = true
 rand.workspace = true
 clap.workspace = true
 eframe.workspace = true
+mimalloc.workspace = true
+
+[dev-dependencies]
+# writes the small checkpoints the tests chat with
+train.workspace = true

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/tensor", "crates/train"]
+members = ["crates/tensor", "crates/train", "crates/infer"]
 
 [workspace.package]
 version = "0.1.0"

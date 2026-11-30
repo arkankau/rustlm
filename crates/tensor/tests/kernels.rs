@@ -1,4 +1,8 @@
-use tensor::kernels::{axpy, dot, matmul};
+use rand::{rngs::StdRng, SeedableRng};
+use tensor::{
+    kernels::{axpy, dot, matmul, matmul_nt},
+    Tensor,
+};
 
 #[test]
 fn test_dot_and_axpy() {
@@ -25,4 +29,49 @@ fn test_matmul_identity_and_zero_k() {
     let mut c = [7.0; 4];
     matmul(&[], &[], &mut c, 2, 0, 2);
     assert_eq!(c, [0.0; 4]);
+}
+
+fn naive(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
+    (0..m * n)
+        .map(|idx| {
+            (0..k)
+                .map(|p| a[idx / n * k + p] * b[p * n + idx % n])
+                .sum()
+        })
+        .collect()
+}
+
+// fewer rows than the 4-row tile take the matrix-vector path (decoding one token)
+#[test]
+fn test_matvec_paths() {
+    let mut rng = StdRng::seed_from_u64(0);
+    // the big ones go over the parallel threshold, 50 and 300 aren't multiples of 16
+    for (k, n) in [(5, 7), (64, 50), (768, 300), (256, 2304)] {
+        for m in 1..4 {
+            let a = Tensor::randn(&[m, k], 1.0, &mut rng);
+            let b = Tensor::randn(&[k, n], 1.0, &mut rng);
+            let want = naive(a.data(), b.data(), m, k, n);
+            let mut c = vec![f32::NAN; m * n];
+            matmul(a.data(), b.data(), &mut c, m, k, n);
+            assert_close(&c, &want, &format!("matmul {m}x{k}x{n}"));
+
+            let bt = b.transpose();
+            let mut c = vec![f32::NAN; m * n];
+            matmul_nt(a.data(), bt.data(), &mut c, m, k, n);
+            assert_close(&c, &want, &format!("matmul_nt {m}x{k}x{n}"));
+        }
+    }
+    // k = 0 still zeroes the output on this path
+    let mut c = [7.0; 3];
+    matmul_nt(&[], &[], &mut c, 1, 0, 3);
+    assert_eq!(c, [0.0; 3]);
+}
+
+fn assert_close(got: &[f32], want: &[f32], what: &str) {
+    for (i, (g, w)) in got.iter().zip(want).enumerate() {
+        assert!(
+            (g - w).abs() <= 1e-3 + 1e-4 * w.abs(),
+            "{what} [{i}]: {g} vs {w}"
+        );
+    }
 }

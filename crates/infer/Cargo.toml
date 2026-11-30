@@ -1,0 +1,18 @@
+[package]
+name = "infer"
+description = "Inference for GPT-2 format checkpoints: KV-cached forward pass, BPE and char tokenizers, sampling"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+tensor.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+# reuses freed buffers instead of giving them back to the os each token
+mimalloc.workspace = true
+
+[dev-dependencies]
+# only as a test oracle: inference must agree with the training crate's forward pass
+train = { path = "../train" }

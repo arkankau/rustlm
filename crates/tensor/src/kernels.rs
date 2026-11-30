@@ -1,4 +1,5 @@
 //! row-major matmul kernels, MR x NR tiles kept in registers, rows split over rayon threads
+//! (or columns, when there are fewer rows than a tile)
 
 use rayon::prelude::*;
 
@@ -9,7 +10,6 @@ const KC: usize = 256;
 const PAR_THRESHOLD: usize = 1 << 15;
 // matmul_nt with at most this many rows in a skips the transpose
 const NT_DOT_ROWS: usize = 16;
-const DOTS_PER_TASK: usize = 256;
 
 /// a * b + c, fused only if the cpu has fma (otherwise mul_add is a slow libm call)
 #[inline(always)]
@@ -57,6 +57,9 @@ pub fn axpy(alpha: f32, x: &[f32], y: &mut [f32]) {
 /// c[m, n] = a[m, k] @ b[k, n]
 pub fn matmul(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize) {
     assert_eq!(a.len(), m * k, "matmul: a has wrong length");
+    if m < MR {
+        return matvec(a, b, c, m, k, n);
+    }
     gemm::<false>(a, b, c, m, k, n);
 }
 
@@ -68,16 +71,7 @@ pub fn matmul_nt(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usi
     // with few rows (like one token at a time) a dot with each row of b is cheaper
     // than transposing all of b
     if m <= NT_DOT_ROWS {
-        c.par_chunks_mut(DOTS_PER_TASK)
-            .enumerate()
-            .for_each(|(task, out)| {
-                for (x, o) in out.iter_mut().enumerate() {
-                    let idx = task * DOTS_PER_TASK + x;
-                    let (i, j) = (idx / n, idx % n);
-                    *o = dot(&a[i * k..(i + 1) * k], &b[j * k..(j + 1) * k]);
-                }
-            });
-        return;
+        return matvec_nt(a, b, c, m, k, n);
     }
     let mut bt = vec![0.0; k * n];
     transpose(b, &mut bt, n, k);
@@ -88,6 +82,73 @@ pub fn matmul_nt(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usi
 pub fn matmul_tn(a: &[f32], b: &[f32], c: &mut [f32], k: usize, m: usize, n: usize) {
     assert_eq!(a.len(), k * m, "matmul_tn: a has wrong length");
     gemm::<true>(a, b, c, m, k, n);
+}
+
+// fewer rows than a tile (decoding one token at a time): the tiled kernel would run a
+// single row block on one thread. this is memory bound (every weight is read once for
+// one multiply-add), so what matters is reading b fast: each task takes a contiguous
+// block of b's rows and sums their contribution into its own partial row. (splitting
+// the columns instead makes every task read short strided pieces of every row; that
+// version made gpt-2 decoding twice as slow.) partials are added in a fixed order, so
+// the result doesn't depend on thread scheduling
+fn matvec(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize) {
+    assert_eq!(b.len(), k * n, "matmul: b has wrong length");
+    assert_eq!(c.len(), m * n, "matmul: c has wrong length");
+    if k == 0 {
+        c.fill(0.0);
+        return;
+    }
+    let rows_of_b = |a_part: &[f32], b_part: &[f32], out: &mut [f32]| {
+        for (&ap, b_row) in a_part.iter().zip(b_part.chunks_exact(n)) {
+            axpy(ap, b_row, out);
+        }
+    };
+    let rows_per_task = ((1 << 16) / n.max(1)).max(8).min(k);
+    for (a_row, c_row) in a.chunks_exact(k).zip(c.chunks_mut(n.max(1))) {
+        c_row.fill(0.0);
+        if k * n < PAR_THRESHOLD {
+            rows_of_b(a_row, b, c_row);
+            continue;
+        }
+        let partials: Vec<Vec<f32>> = a_row
+            .par_chunks(rows_per_task)
+            .zip(b.par_chunks(rows_per_task * n))
+            .map(|(a_part, b_part)| {
+                let mut out = vec![0.0; n];
+                rows_of_b(a_part, b_part, &mut out);
+                out
+            })
+            .collect();
+        for partial in &partials {
+            c_row.iter_mut().zip(partial).for_each(|(x, &y)| *x += y);
+        }
+    }
+}
+
+// same for a @ b^T: rows of b are contiguous, so each output is one dot product and
+// b never needs transposing (it's the 50257 x 768 embedding table for the lm head)
+fn matvec_nt(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize) {
+    assert_eq!(a.len(), m * k, "matmul_nt: a has wrong length");
+    assert_eq!(c.len(), m * n, "matmul_nt: c has wrong length");
+    if k == 0 {
+        c.fill(0.0);
+        return;
+    }
+    // ~64k multiply-adds per task to amortize scheduling
+    let rows = ((1 << 16) / k).clamp(NR, n.max(NR));
+    for (a_row, c_row) in a.chunks_exact(k).zip(c.chunks_mut(n.max(1))) {
+        let task = |(t, c_part): (usize, &mut [f32])| {
+            let j0 = t * rows;
+            for (j, out) in c_part.iter_mut().enumerate() {
+                *out = dot(a_row, &b[(j0 + j) * k..(j0 + j + 1) * k]);
+            }
+        };
+        if k * n < PAR_THRESHOLD {
+            c_row.chunks_mut(rows).enumerate().for_each(task);
+        } else {
+            c_row.par_chunks_mut(rows).enumerate().for_each(task);
+        }
+    }
 }
 
 // with TRANS_A, a(i, p) is at a[p * m + i] instead of a[i * k + p]

@@ -273,6 +273,48 @@ fn qkv_dims(qkv: &Tensor, n_head: usize) -> (usize, usize, usize) {
     (s[0], s[1], c)
 }
 
+/// attention for inference with a kv cache: q [n, C] holds the queries of the n newest
+/// positions, k and v [L, C] hold the keys/values of every position so far (the new ones
+/// included). query i sits at position offset + i, so it sees keys 0..=offset + i
+pub fn attention_cached(q: &Tensor, k: &[f32], v: &[f32], n_head: usize, offset: usize) -> Tensor {
+    let (n, c) = q.dims2();
+    assert_eq!(
+        c % n_head,
+        0,
+        "attention_cached: C={c} not divisible by n_head={n_head}"
+    );
+    assert!(
+        k.len() == v.len() && k.len().is_multiple_of(c),
+        "attention_cached: k ({}) and v ({}) must both be [L, {c}]",
+        k.len(),
+        v.len()
+    );
+    let len = k.len() / c;
+    assert!(
+        offset + n <= len,
+        "attention_cached: {n} queries at offset {offset} but only {len} cached keys"
+    );
+    let hs = c / n_head;
+    let scale = 1.0 / (hs as f32).sqrt();
+    let mut out = vec![0.0; n * c];
+    // one task per (query, head): heads are contiguous hs-wide slices of each row, so
+    // decoding a single token still spreads over n_head threads
+    out.par_chunks_mut(hs)
+        .zip(q.data().par_chunks(hs))
+        .enumerate()
+        .for_each(|(task, (o, qh))| {
+            let (i, h) = (task / n_head, task % n_head);
+            let mut scores: Vec<f32> = (0..=offset + i)
+                .map(|j| dot(qh, &k[j * c + h * hs..][..hs]) * scale)
+                .collect();
+            softmax_inplace(&mut scores);
+            for (j, &p) in scores.iter().enumerate() {
+                axpy(p, &v[j * c + h * hs..][..hs], o);
+            }
+        });
+    Tensor::new(out, &[n, c])
+}
+
 /// mean cross entropy of logits [..., V], one target per row, also returns probs for backward
 pub fn cross_entropy(logits: &Tensor, targets: &[usize]) -> (f32, Tensor) {
     let v = logits.last_dim();

@@ -110,4 +110,59 @@ fn main() {
         time(10, || nn::cross_entropy(&logits, &targets)),
         0.0,
     );
+
+    decode_shapes(&mut rng);
+}
+
+// one new token at a time through gpt-2 small (C=768, V=50257), these are memory bound
+fn decode_shapes(rng: &mut StdRng) {
+    let (c, v, nh) = (768, 50257, 12);
+    println!("\ndecode, one token at gpt-2 small shapes (GB/s = weight bytes read)");
+    let x = Tensor::randn(&[1, c], 1.0, rng);
+    let h = Tensor::randn(&[1, 4 * c], 1.0, rng);
+    let w_attn = Tensor::randn(&[c, 3 * c], 1.0, rng);
+    let w_fc = Tensor::randn(&[c, 4 * c], 1.0, rng);
+    let w_proj = Tensor::randn(&[4 * c, c], 1.0, rng);
+    let wte = Tensor::randn(&[v, c], 1.0, rng);
+    let gemv = |name: &str, secs: f64, w: &Tensor| {
+        let bytes = (w.numel() * 4) as f64;
+        println!(
+            "{name:<38} {:>8.3} ms {:>8.1} GB/s",
+            secs * 1e3,
+            bytes / secs / 1e9
+        );
+    };
+    gemv(
+        "matvec c_attn [1,C]@[C,3C]",
+        time(50, || x.matmul(&w_attn)),
+        &w_attn,
+    );
+    gemv(
+        "matvec c_fc   [1,C]@[C,4C]",
+        time(50, || x.matmul(&w_fc)),
+        &w_fc,
+    );
+    gemv(
+        "matvec c_proj [1,4C]@[4C,C]",
+        time(50, || h.matmul(&w_proj)),
+        &w_proj,
+    );
+    gemv(
+        "lm_head [1,C]@[V,C]^T",
+        time(10, || x.matmul_nt(&wte)),
+        &wte,
+    );
+
+    for len in [128, 1024] {
+        let q = Tensor::randn(&[1, c], 1.0, rng);
+        let k = Tensor::randn(&[len, c], 1.0, rng);
+        let vv = Tensor::randn(&[len, c], 1.0, rng);
+        report(
+            &format!("attention_cached 1 query, {len} keys"),
+            time(50, || {
+                nn::attention_cached(&q, k.data(), vv.data(), nh, len - 1)
+            }),
+            4.0 * (len * c) as f64,
+        );
+    }
 }

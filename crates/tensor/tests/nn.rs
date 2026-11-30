@@ -127,6 +127,55 @@ fn test_attention_forward() {
     }
 }
 
+// splits one batch row of qkv [T, 3C] into q, k, v each [T, C]
+fn split_qkv(qkv: &[f32], t: usize, c: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let part = |which: usize| -> Vec<f32> {
+        (0..t)
+            .flat_map(|i| qkv[i * 3 * c + which * c..][..c].iter().copied())
+            .collect()
+    };
+    (part(0), part(1), part(2))
+}
+
+#[test]
+fn test_attention_cached_matches_causal() {
+    let mut rng = StdRng::seed_from_u64(4);
+    let (t, c, nh) = (7, 12, 3);
+    let qkv = Tensor::randn(&[1, t, 3 * c], 1.0, &mut rng);
+    let (expected, _) = causal_attention(&qkv, nh);
+    let (q, k, v) = split_qkv(qkv.data(), t, c);
+
+    // all queries at once (prefill)
+    let all = attention_cached(&Tensor::new(q.clone(), &[t, c]), &k, &v, nh, 0);
+    assert!(all.allclose(&expected.clone().reshape(&[t, c]), 1e-5, 1e-6));
+
+    // one query at a time, seeing only the keys cached so far (decode)
+    for i in 0..t {
+        let qi = Tensor::new(q[i * c..(i + 1) * c].to_vec(), &[1, c]);
+        let row = attention_cached(&qi, &k[..(i + 1) * c], &v[..(i + 1) * c], nh, i);
+        let want = &expected.data()[i * c..(i + 1) * c];
+        for (a, b) in row.data().iter().zip(want) {
+            assert!((a - b).abs() < 1e-5, "position {i}: {a} vs {b}");
+        }
+    }
+
+    // a prompt prefilled in two chunks: positions 4..7 at offset 4
+    let tail = Tensor::new(q[4 * c..].to_vec(), &[3, c]);
+    let rows = attention_cached(&tail, &k, &v, nh, 4);
+    assert!(rows.allclose(
+        &Tensor::new(expected.data()[4 * c..].to_vec(), &[3, c]),
+        1e-5,
+        1e-6
+    ));
+}
+
+#[test]
+#[should_panic(expected = "cached keys")]
+fn test_attention_cached_too_few_keys() {
+    let q = Tensor::zeros(&[2, 4]);
+    let _ = attention_cached(&q, &[0.0; 8], &[0.0; 8], 2, 1);
+}
+
 #[test]
 fn test_attention_grads() {
     let mut rng = StdRng::seed_from_u64(3);

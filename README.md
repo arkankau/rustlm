@@ -87,7 +87,7 @@ The checkpoint is saved whenever validation loss improves.
 
 4 layers, 4 heads, 128-dim embeddings, 128-character context: 0.82M parameters.
 Trained for 3000 steps of 32×128 characters (about 12 passes over the text) on a
-4-core Xeon, which took **14 minutes**.
+4-core Xeon, which took **14 minutes** (the same run takes 4.5 minutes on an Apple M4 Pro).
 
 | | step 0 | step 1000 | step 2000 | step 3000 |
 |---|---|---|---|---|
@@ -396,7 +396,8 @@ the 48 matrix-vector products per token costs about as much as the reading itsel
 **Errors.** Loading returns `LoadError`, an enum whose variants (I/O, bad JSON, invalid
 contents) all carry the file's path, so a wrong folder reports, say,
 `models/x/model.safetensors: wte.weight has shape [65, 128] but the config wants [50257, 768]`.
-The CLI's `run`-style functions propagate errors with `?` into `Box<dyn Error>`.
+`infer`'s `generate` and `eval` subcommands return `Result<(), Box<dyn Error>>`, so `?`
+turns a `LoadError` into a boxed error, and `main` prints it once.
 
 ## Checkpoint format (contract with inference)
 
